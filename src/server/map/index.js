@@ -1,0 +1,46 @@
+// The move-your-car map (VoX 2026-12-17): where the car is, and the nearby curbs it could move to, coloured by their
+// next sweep, as a PNG for the DM, plus the numbered list the DM prints. map/nearby.js (OSM), map/sides.js (curbs),
+// map/schedule.js (Recollect), map/render.js (SVG -> PNG). Any failure throws: the caller sends the text DM alone.
+import { fetchNearby } from './nearby.js';
+import { curbsNear } from './sides.js';
+import { scheduleCurbs, addDays } from './schedule.js';
+import { moveMapSvg, svgToPng } from './render.js';
+import { formatDay } from '../notifications/planner.js';
+
+export const MAP_R = 200, PICKS = 3;
+
+/** the curbs worth moving to, numbered: not the car's own curb, clear, nearest first; at most PICKS */
+export function pickCurbs(scheduled, { carStreet = null, carSide = null } = {}) {
+  const own = (c) => carStreet && c.street === carStreet && c.parity === carSide;
+  // clear only (no sweep for 5+ days): an amber curb can sweep the same morning as the car's own, which would
+  // contradict the DM; amber curbs are still drawn
+  const picks = scheduled.filter((c) => !own(c) && c.status === 'clear').sort((a, b) => a.distM - b.distM).slice(0, PICKS);
+  const n = new Map(picks.map((c, i) => [c, i + 1]));
+  return { curbs: scheduled.map((c) => ({ ...c, n: n.get(c) ?? null, own: own(c) })), picks };
+}
+
+/** the DM's list: "1. Elm St, even side (~60 m): clear until Mon 12/29" */
+export function pickLines(picks) {
+  return picks.map((c, i) => {
+    const when = c.next ? `next sweep ${formatDay(c.next.date)}` : 'no sweeping in the next 30 days';
+    return `${i + 1}. ${c.street}, ${c.parity} side (~${Math.max(10, Math.round(c.distM / 10) * 10)} m): ${when}`;
+  });
+}
+
+/**
+ * { lat, lng, todayET, pastNoon (the cron's noon / evening runs), carStreet, carSide (the car's own curb, left out of the
+ *   picks), title, subtitle } -> { png (Buffer), lines (string[]), picks, curbs }
+ * deps: injectable for tests ({ fetchNearby, scheduleCurbs, svgToPng })
+ */
+export async function buildMoveMap({ lat, lng, todayET, pastNoon = false, carStreet = null, carSide = null, title = '', subtitle = '' }, deps = {}) {
+  const D = { fetchNearby, scheduleCurbs, svgToPng, ...deps };
+  const near = await D.fetchNearby(lat, lng);
+  const car = { lat, lng };
+  const curbs = curbsNear({ streets: near.streets, buildings: near.addressed, car });
+  if (!curbs.length) throw new Error('no curbs with OSM house numbers near the car');
+  // after noon the day's 8 AM - 12 PM sweep is over: a curb swept today is clear until its next one
+  const scheduled = await D.scheduleCurbs(curbs, { today: todayET, from: pastNoon ? addDays(todayET, 1) : todayET });
+  const { curbs: drawn, picks } = pickCurbs(scheduled, { carStreet, carSide });
+  const svg = moveMapSvg({ car, R: MAP_R, streets: near.streets, buildings: near.buildings, curbs: drawn, title, subtitle });
+  return { png: D.svgToPng(svg), svg, lines: pickLines(picks), picks, curbs: drawn };
+}

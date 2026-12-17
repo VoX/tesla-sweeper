@@ -27,6 +27,16 @@ Once connected, opt-in via "🔔 Daily Slack Pings" to receive a Slack DM 1, 2, 
 
 A confirmation DM is sent the moment you click Enable so you know the wiring works. If a sub starts failing (Tesla token revoked, vehicle removed), you get a one-time "your sub broke, re-enable" DM after 3 consecutive failures, then once per day until you re-enable.
 
+### Move map
+
+A DM that says to move the car (the heads-up, the last call, the 7 AM day-of) carries a PNG map: the car, nearby
+streets and buildings from OpenStreetMap, and each nearby curb coloured by its next sweep (green: none for 5+ days,
+amber: 2-4 days, red: today or tomorrow), with the nearest clear curbs numbered and listed in the DM. Drawn on the
+server (`src/server/map/`, SVG via resvg), no map tiles. Curb sides come from OSM house numbers (as the car's own
+side does), schedules from Recollect by the nearest indexed address on each curb. Overpass answers are cached on disk
+per ~100 m cell for 30 days (`data/map-cache/`). Any failure sends the text DM alone; `SWEEPER_MOVE_MAP=0` turns the
+map off. Uploading needs the Slack app's `files:write` scope.
+
 ### 6h check cache
 
 Subsequent page opens within 6 hours of a successful "Check My Car" hydrate from `localStorage` instead of waking the car. The button still bypasses cache for an explicit live check.

@@ -46,3 +46,36 @@ export async function postSlackDM(slack_user_id, text) {
   if (!data.ok) console.error('[slack-dm] postMessage failed:', data.error);
   return { ok: !!data.ok, error: data.error };
 }
+
+// Post a Slack DM with a PNG attached (the move map, 2026-12-17): the file and the text arrive as ONE message
+// (files.completeUploadExternal's initial_comment, which renders mrkdwn like a postMessage text). Needs the
+// files:write scope (added to the install 12-17) and im:write for conversations.open: an upload is shared into a
+// conversation id, not a user id. Total like postSlackDM: never throws. On any failure the caller sends the text
+// alone (a lost answer to the last call can then mean the DM twice, which beats a missed move-your-car).
+export async function postSlackDMWithImage(slack_user_id, text, png, { filename = 'map.png', title = 'map', fetcher = fetchWithTimeout } = {}) {
+  const token = botToken();
+  if (!token) return { ok: false, error: 'no Slack bot token (slack-install.json or SLACK_BOT_TOKEN)' };
+  const auth = { Authorization: `Bearer ${token}` };
+  const form = () => ({ ...auth, 'Content-Type': 'application/x-www-form-urlencoded' });
+  const call = async (method, params) => {
+    const res = await fetcher(`https://slack.com/api/${method}`, { method: 'POST', headers: form(), body: new URLSearchParams(params) });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) throw new Error(`${method}: ${data.error || `HTTP ${res.status}`}`);
+    return data;
+  };
+  try {
+    const dm = await call('conversations.open', { users: slack_user_id });
+    const channel = dm.channel?.id;
+    if (!channel) throw new Error('conversations.open: no channel id');
+    const up = await call('files.getUploadURLExternal', { filename, length: String(png.length) });
+    const put = await fetcher(up.upload_url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: png });
+    if (!put.ok) throw new Error(`upload: HTTP ${put.status}`);
+    await call('files.completeUploadExternal', {
+      files: JSON.stringify([{ id: up.file_id, title }]), channel_id: channel, initial_comment: text,
+    });
+    return { ok: true };
+  } catch (e) {
+    console.error('[slack-dm] image DM failed:', e?.message || e);
+    return { ok: false, error: e?.message || String(e) };
+  }
+}

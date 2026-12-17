@@ -151,7 +151,7 @@ async function whichSideOnce(lat, lng) {
 
 // Project P onto segment AB (lat/lng treated as planar — fine at street scale).
 // Returns { dist, t (clamped 0..1), foot (the projection point) }.
-function projectPointToSegment(P, A, B) {
+export function projectPointToSegment(P, A, B) {
   const dx = B.lng - A.lng, dy = B.lat - A.lat;
   const len2 = dx * dx + dy * dy;
   if (len2 === 0) {
@@ -163,7 +163,7 @@ function projectPointToSegment(P, A, B) {
   return { dist: Math.hypot(P.lng - fx, P.lat - fy), t, foot: { lat: fy, lng: fx } };
 }
 
-function crossSign(A, B, P) {
+export function crossSign(A, B, P) {
   const dx = B.lng - A.lng, dy = B.lat - A.lat;
   const px = P.lng - A.lng, py = P.lat - A.lat;
   const c = dx * py - dy * px;
@@ -175,7 +175,7 @@ function crossSign(A, B, P) {
 // barrel; only used by overpass.test.js directly.
 export function _resetSideCache() { sideCache.clear(); }
 
-function haversineMeters(lat1, lng1, lat2, lng2) {
+export function haversineMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000;
   const toRad = (d) => d * Math.PI / 180;
   const dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);

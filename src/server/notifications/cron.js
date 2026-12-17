@@ -31,6 +31,7 @@ import { getTeslaAccess } from '../integrations/tesla-auth.js';
 import { reverseGeocodeLocation } from '../integrations/nominatim.js';
 import { postSlackDM, escapeSlack } from '../integrations/slack.js';
 import { runSweepCheck } from '../sweep/check.js';
+import { sendMoveDM } from '../map/dm.js';
 
 const STUCK_FAIL_THRESHOLD = 3;
 const STUCK_DM_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -83,6 +84,9 @@ export async function checkSubNow(sub, todayET) {
     if (latitude == null || longitude == null) throw new Error('No vehicle location');
 
     const geo = await reverseGeocodeLocation(latitude, longitude);
+    // for the move map (map/dm.js). Non-enumerable: the car's coordinates stay out of every JSON response and log
+    // line built from `out` (the /api/notifications/run answer is the results array).
+    Object.defineProperty(out, 'loc', { value: { lat: latitude, lng: longitude, street: geo.street || null }, enumerable: false });
     const addr = [geo.house_number, geo.street].filter(Boolean).join(' ');
     out.address = geo.display_name || addr;
     if (!addr) throw new Error('No street resolved from coordinates');
@@ -235,10 +239,12 @@ export async function runNotifications({ mode = 'daily', todayET: todayOverride 
           ? out.last_dm_key === key
           : out.last_dm_date === todayET;
         if (dup) { out.dm_skipped = 'already-sent'; continue; }
-        const dm = await postSlackDM(out.slack_user_id,
-          formatPlanDM({ vehicleName: out.vehicle_name, address: out.address, plan: out.plan, nearestNote: out.nearest_note }));
+        // the noon and evening runs: today's 8 AM - 12 PM sweep is over, so the map counts from tomorrow
+        const dm = await sendMoveDM({ out, todayET, pastNoon: true, event: out.plan.primaryEvent,
+          text: formatPlanDM({ vehicleName: out.vehicle_name, address: out.address, plan: out.plan, nearestNote: out.nearest_note }) });
         out.dm_sent = dm.ok;
         out.dm_error = dm.error || null;
+        out.dm_map = dm.map;
         if (dm.ok) patchUser(out.sub_id, { last_dm_date: todayET, last_dm_key: key });
       }
     } else if (mode === 'dayof') {
@@ -248,10 +254,12 @@ export async function runNotifications({ mode = 'daily', todayET: todayOverride 
       for (const out of results) {
         if (!out.ok || out.status !== 'danger') continue;
         if (out.last_dayof_date === todayET) { out.dm_skipped = 'already-sent'; continue; }
-        const dm = await postSlackDM(out.slack_user_id,
-          formatDayOfDM({ vehicleName: out.vehicle_name, address: out.address, message: out.message, nearestNote: out.nearest_note }));
+        const event = (out.sweep_events || []).find((e) => e.date === todayET && (!out.car_side || e.side === out.car_side || e.side === 'both')) || null;
+        const dm = await sendMoveDM({ out, todayET, pastNoon: false, event,
+          text: formatDayOfDM({ vehicleName: out.vehicle_name, address: out.address, message: out.message, nearestNote: out.nearest_note }) });
         out.dm_sent = dm.ok;
         out.dm_error = dm.error || null;
+        out.dm_map = dm.map;
         if (dm.ok) patchUser(out.sub_id, { last_dayof_date: todayET });
       }
     } else if (mode === 'weekly') {
@@ -343,7 +351,8 @@ function logRun(label, r) {
   const dup = r.results.filter(o => o.dm_skipped || o.digest_skipped).length;
   const dmFails = r.results.filter(o => o.dm_sent === false || o.digest_sent === false);
   const stuck = r.results.filter(o => o.error_dm_sent).length;
-  console.log(`[cron] ${label} subs=${r.results.length} sent=${sent} dup=${dup} stuck_dm=${stuck} errs=${errs.length} dm_fails=${dmFails.length}${r.off_season ? ' (off-season)' : ''}`);
+  const maps = r.results.filter(o => o.dm_map).length;
+  console.log(`[cron] ${label} subs=${r.results.length} sent=${sent} maps=${maps} dup=${dup} stuck_dm=${stuck} errs=${errs.length} dm_fails=${dmFails.length}${r.off_season ? ' (off-season)' : ''}`);
   for (const o of errs) console.warn(`[cron] ${label} sub ${o.sub_id} (${o.vehicle_name}) error [${o.error_class}]: ${o.error} (fails=${o.consecutive_failures})`);
   for (const o of dmFails) console.warn(`[cron] ${label} sub ${o.sub_id} (${o.vehicle_name}) DM failed: ${o.dm_error || o.digest_error}`);
 }

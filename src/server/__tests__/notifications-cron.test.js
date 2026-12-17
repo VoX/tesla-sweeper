@@ -43,6 +43,9 @@ vi.mock('../integrations/nominatim.js', () => ({
 
 vi.mock('../integrations/slack.js', () => ({
   postSlackDM: vi.fn().mockResolvedValue({ ok: true }),
+  // the move map's upload path (map/dm.js); the map is off in tests (src/server/vitest.config.js), so the DMs
+  // below go through postSlackDM and this must never be called
+  postSlackDMWithImage: vi.fn().mockResolvedValue({ ok: true }),
   // planner.js (unmocked) imports this from the mocked module — give it
   // the real behavior so DM text assertions stay meaningful.
   escapeSlack: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
@@ -68,7 +71,7 @@ const SWEEP_T3 = {
 };
 
 const { loadStore, patchUser, loadSubscribedUsers } = await import('../store/users.js');
-const { postSlackDM } = await import('../integrations/slack.js');
+const { postSlackDM, postSlackDMWithImage } = await import('../integrations/slack.js');
 const { getTeslaAccess } = await import('../integrations/tesla-auth.js');
 const { fetchVehicleData, listVehicles } = await import('../integrations/tesla.js');
 const { runNotifications, planDmKey } = await import('../notifications/cron.js');
@@ -154,6 +157,16 @@ describe('runNotifications dispatch — plan-aware dedup', () => {
     expect(postSlackDM).toHaveBeenCalledWith('U060NLFUM', expect.stringContaining('Move'));
     const key = planDmKey(TODAY, out.results[0].plan);
     expect(patchUser).toHaveBeenCalledWith('sub1', { last_dm_date: TODAY, last_dm_key: key });
+  });
+
+  it('keeps the car\'s coordinates out of the results (the run endpoint returns them as JSON)', async () => {
+    const out = await run({ mode: 'daily' });
+    expect(out.results[0].loc).toBeDefined();            // the move map reads it
+    const json = JSON.stringify(out);
+    expect(json.includes('"loc"')).toBe(false);
+    expect(json.includes('"lat"')).toBe(false);
+    expect(postSlackDMWithImage).not.toHaveBeenCalled();  // the map is off in tests
+    expect(out.results[0].dm_map).toBe(false);
   });
 
   it('evening re-run with an UNCHANGED plan dedupes on the key', async () => {
