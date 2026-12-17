@@ -81,6 +81,7 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
 
   // street names along their longest way, at the first spot (from the middle out) clear of everything placed
   const labelPts = [];
+  const top = title ? (subtitle ? 66 : 46) : 8;   // labels stay under a title bar when there is one
   const byName = new Map();
   for (const s of streets) { const px = s.geom.map(P); const len = px.reduce((a, p, i) => (i ? a + Math.hypot(p[0] - px[i - 1][0], p[1] - px[i - 1][1]) : 0), 0); if (!byName.has(s.name) || byName.get(s.name).len < len) byName.set(s.name, { px, len }); }
   // the car's street first, then the rest longest first
@@ -100,7 +101,7 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
       if (ang > Math.PI / 2) ang -= Math.PI; else if (ang < -Math.PI / 2) ang += Math.PI;
       const ux = Math.cos(ang), uy = Math.sin(ang), p = pts[i];
       const samples = [-1, -0.5, 0, 0.5, 1].map((f) => [p[0] + ux * half * f, p[1] + uy * half * f]);
-      if (!samples.every((q) => q[0] > 6 && q[0] < size - 6 && q[1] > 66 && q[1] < size - 20)) continue;
+      if (!samples.every((q) => q[0] > 6 && q[0] < size - 6 && q[1] > top && q[1] < size - 20)) continue;
       if (!samples.every((q) => free(q) && far(q, avoid, 26) && far(q, labelPts, 14))) continue;
       labelPts.push(...samples);
       const deg = (ang * 180 / Math.PI).toFixed(1);

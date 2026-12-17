@@ -7,7 +7,7 @@ import { scheduleCurbs, addDays } from './schedule.js';
 import { moveMapSvg, svgToPng } from './render.js';
 import { formatDay } from '../notifications/planner.js';
 
-export const MAP_R = 200;
+export const MAP_R = 174;   // metres each way from the car (VoX 12-17: 200 zoomed in ~15%)
 export const LOOKUPS = 48;   // the nearest curbs given a schedule (the rest are not drawn); each address cached a week
 
 const ET_HOUR = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hour12: false });
@@ -64,7 +64,8 @@ export async function buildMoveMap({ lat, lng, todayET, pastNoon = false, carStr
   const { curbs: banded, nextUp } = bandCurbs(scheduled, now);
   const drawn = markOwn(banded, { carStreet, carSide });
   const nextLabel = nextUp ? `next sweep, ${formatDay(nextUp)}` : 'the next sweep after that';
-  const svg = moveMapSvg({ car, R: MAP_R, streets: near.streets, buildings: near.buildings, curbs: drawn, title, subtitle, nextLabel });
+  // no title bar on the image (VoX 12-17); the title stays the Slack file's name (dm.js)
+  const svg = moveMapSvg({ car, R: MAP_R, streets: near.streets, buildings: near.buildings, curbs: drawn, nextLabel });
   signal?.throwIfAborted();
   return { png: await D.svgToPng(svg), svg, curbs: drawn };
 }
