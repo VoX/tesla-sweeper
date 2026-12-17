@@ -14,7 +14,7 @@ const { curbsNear, curbStatus, blockAround } = await import('../map/sides.js');
 const { streetKey, sameAddress, scheduleCurbs, _resetScheduleCache } = await import('../map/schedule.js');
 const { parseNearby, cellOf, fetchNearby, pruneDisk, _resetNearbyCache, CACHE_DIR } = await import('../map/nearby.js');
 const { pickCurbs, pickLines, buildMoveMap } = await import('../map/index.js');
-const { moveMapSvg, svgToPng, offsetLine } = await import('../map/render.js');
+const { moveMapSvg, svgToPng, offsetLine, COLORS, PALE } = await import('../map/render.js');
 const { sendMoveDM, picksBlock, mapTitles } = await import('../map/dm.js');
 const { postSlackDMWithImage } = await import('../integrations/slack.js');
 const { crossSign } = await import('../integrations/overpass.js');
@@ -25,6 +25,8 @@ const N = 0.0002, S = -0.0002;
 /** which curb (north / south) a curb's drawn line is on: its sign against a point north of its block */
 const drawnSide = (c) => { const w = c.ways[0]; const mid = w.geom[Math.floor(w.geom.length / 2)];
   return crossSign(w.geom[0], w.geom.at(-1), { lat: mid.lat + 0.001, lng: mid.lng }) === w.sign ? 'north' : 'south'; };
+/** each parity's nearest curb (curbs come nearest first) */
+const nearestBy = (curbs) => { const o = {}; for (const c of curbs) o[c.parity] ??= c; return o; };
 
 describe('sides: curbs per way', () => {
   // an east-west "Elm Street", two OSM ways meeting at -71.100, the second digitised WEST (reversed). Odd numbers on
@@ -41,7 +43,7 @@ describe('sides: curbs per way', () => {
   const elm = () => curbsNear({ streets: [{ name: 'Elm Street', geom: w1 }, { name: 'Elm Street', geom: w2 }], buildings: elmBuildings, car });
 
   it('finds the odd curb north and the even curb south on a reversed way', () => {
-    const byP = Object.fromEntries(elm().map((c) => [c.parity, c]));
+    const byP = nearestBy(elm());
     expect(drawnSide(byP.odd)).toBe('north');
     expect(drawnSide(byP.even)).toBe('south');
     expect(byP.even.rep.num).toBe(8);          // -71.0995 south: nearest the car at -71.0994 (on the reversed way)
@@ -60,7 +62,7 @@ describe('sides: curbs per way', () => {
       ...[2, 4, 6, 8].map((num, i) => ({ num, street: 'Elm Street', lat: LAT - 0.0003, lng: -71.1012 + i * 0.0008 })),
     ];
     const curbs = curbsNear({ streets: [U1, N1, S1].map((geom) => ({ name: 'Elm Street', geom })), buildings: bld, car: { lat: LAT - 0.0002, lng: -71.1 } });
-    const byP = Object.fromEntries(curbs.map((c) => [c.parity, c]));
+    const byP = nearestBy(curbs);
     expect(Object.keys(byP).sort()).toEqual(['even', 'odd']);
     expect(drawnSide(byP.odd)).toBe('north');
     expect(drawnSide(byP.even)).toBe('south');
@@ -93,6 +95,19 @@ describe('sides: curbs per way', () => {
     const lngs = c.ways[0].geom.map((p) => p.lng);
     expect(Math.min(...lngs)).toBeCloseTo(-71.101, 6);
     expect(Math.max(...lngs)).toBeCloseTo(-71.099, 6);
+  });
+
+  it('gives every block of a side its own curb, each with its own address', () => {
+    // two cross streets cut Elm into three blocks; even houses on the west and middle blocks, odd on the middle one
+    const elmLine = [-71.103, -71.101, -71.100, -71.099, -71.097].map((lng) => ({ lat: LAT, lng }));
+    const cross = (lng) => ({ name: `Cross ${lng}`, geom: [{ lat: LAT - 0.001, lng }, { lat: LAT, lng }, { lat: LAT + 0.001, lng }] });
+    const bld = [2, 4].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + S, lng: -71.1025 + i * 0.0002 }))
+      .concat([6, 8].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + S, lng: -71.1003 + i * 0.0002 })))
+      .concat([{ num: 1, street: 'Elm Street', lat: LAT + N, lng: -71.1003 }, { num: 3, street: 'Elm Street', lat: LAT + N, lng: -71.1025 }]);
+    const even = curbsNear({ streets: [{ name: 'Elm Street', geom: elmLine }, cross(-71.101), cross(-71.099)], buildings: bld,
+      car: { lat: LAT - 0.0001, lng: -71.1003 } }).filter((c) => c.parity === 'even');
+    expect(even.map((c) => c.rep.num)).toEqual([6, 4]);        // the middle block (by the car) first, then the west one
+    expect(Math.max(...even[1].ways[0].geom.map((p) => p.lng))).toBeCloseTo(-71.101, 6);   // the west block ends at the cross street
   });
 
   it('caps a long block 120 m each way from the address', () => {
@@ -227,14 +242,21 @@ describe('nearby: Overpass, its cell cache and retries', () => {
 describe('picks, render and the whole map', () => {
   const sched = (street, parity, status, distM, date = null) => ({ street, parity, status, distM, next: date ? { date } : null, rep: { num: 1 }, ways: [] });
 
+  it('the car\'s own curb is only the nearest block of its street and side; another block of it can be picked', () => {
+    const near = sched('Elm Street', 'even', 'sweep', 5), far = sched('Elm Street', 'even', 'clear', 60);
+    const { picks, curbs } = pickCurbs([near, far], { carStreet: 'Elm Street', carSide: 'even' });
+    expect(curbs.map((c) => c.own)).toEqual([true, false]);
+    expect(picks).toEqual([far]);
+  });
+
   it('picks clear curbs only, nearest first, never the car\'s own, at most three', () => {
     const all = [sched('Elm Street', 'odd', 'sweep', 5), sched('Elm Street', 'even', 'clear', 5, '2026-07-20'),
       sched('Oak Street', 'odd', 'soon', 10), sched('Oak Street', 'even', 'clear', 30), sched('Ash Street', 'odd', 'clear', 20),
       sched('Ash Street', 'even', 'clear', 40)];
     const { picks, curbs } = pickCurbs(all, { carStreet: 'Elm Street', carSide: 'even' });
     expect(picks.map((c) => `${c.street} ${c.parity}`)).toEqual(['Ash Street odd', 'Oak Street even', 'Ash Street even']);
-    expect(curbs.find((c) => c.own).parity).toBe('even');
-    expect(pickLines(picks)[0]).toBe('1. Ash Street, odd side (~20 m): no sweeping in the next 30 days');
+    expect(curbs.filter((c) => c.own).map((c) => c.parity)).toEqual(['even']);
+    expect(pickLines(picks)[0]).toBe('1. Ash Street, odd side near #1 (~20 m): no sweeping in the next 30 days');
   });
 
   it('offsets to the left of the direction of travel (+) in screen terms', () => {
@@ -251,7 +273,13 @@ describe('picks, render and the whole map', () => {
     const r = await buildMoveMap({ lat: LAT - 0.00005, lng: -71.1, todayET: '2026-07-01', pastNoon: true, carStreet: 'Elm Street', carSide: 'even', title: 'T' },
       { fetchNearby: async () => near, scheduleCurbs });
     expect(scheduleCurbs.mock.calls[0][1]).toMatchObject({ today: '2026-07-01', from: '2026-07-02' });
-    expect(r.lines).toEqual(['1. Elm Street, odd side (~10 m): no sweeping in the next 30 days']);
+    expect(r.lines).toEqual(['1. Elm Street, odd side near #3 (~10 m): no sweeping in the next 30 days']);
+    // the car's curb (even, red) bold in the full colour; the other side in the pale one
+    // (curbs are <path>s; the legend's swatches are <line>s in the same colours)
+    const curbPath = (col, w) => new RegExp(`<path [^>]*stroke="${col}" stroke-width="${w}"`).test(r.svg);
+    expect(curbPath(COLORS.sweep, 7)).toBe(true);
+    expect(curbPath(PALE.clear, 5)).toBe(true);
+    expect(curbPath(COLORS.clear, 7)).toBe(false);
     expect([...r.png.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     expect(r.svg).toContain('>1</text>');
     expect(r.svg).toContain('OpenStreetMap contributors');
