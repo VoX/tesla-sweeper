@@ -91,7 +91,8 @@ export async function checkSubNow(sub, todayET) {
     out.address = geo.display_name || addr;
     if (!addr) throw new Error('No street resolved from coordinates');
 
-    const sweep = await runSweepCheck({ address: addr, today_date: todayET, lat: latitude, lng: longitude, city: geo.city });
+    // nobody is watching a page: the side may wait out Overpass's slow days (check.js SIDE_WAIT_MS)
+    const sweep = await runSweepCheck({ address: addr, today_date: todayET, lat: latitude, lng: longitude, city: geo.city, sideWaitMs: 150000 });
     out.found = !!sweep.found;
     out.days_until_next = sweep.days_until_next ?? null;
     out.status = sweep.status || null;

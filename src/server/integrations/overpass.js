@@ -1,99 +1,50 @@
-// OSM Overpass-based side detection. Picks the closest named drivable
+// OSM-based side detection. Picks the closest named drivable
 // highway segment to a lat/lng, takes the 2D cross-product sign to know
-// which side of A→B the pin is on, then queries OSM buildings tagged
-// addr:street=<road> and tallies even-vs-odd house numbers per side to
+// which side of A→B the pin is on, then takes the OSM buildings and address
+// points on addr:street=<road> and tallies even-vs-odd house numbers per side to
 // map cross sign → odd/even parity. Beats houseNum%2 when a car parks
 // across from its own address.
 
-import { fetchWithTimeout, UA } from '../util/fetch.js';
+import { fetchNearby } from '../map/nearby.js';
 
-const overpass = (q) =>
-  fetchWithTimeout(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(q)}`,
-    { headers: { 'User-Agent': UA } });
-
-// 30-day cache keyed on rounded lat/lng — Overpass under load can take
-// 5+s per call and the same parked-car coords are queried repeatedly
-// (cron + manual checks). Cache misses go through a 3-attempt retry
-// loop with 5s in-query timeouts each → 15s ceiling before fallback.
-const SIDE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const sideCache = new Map();
-const MAX_ATTEMPTS = 3;
-
-export async function whichSide(lat, lng) {
-  const key = `${Number(lat).toFixed(5)},${Number(lng).toFixed(5)}`;
-  const hit = sideCache.get(key);
-  if (hit && Date.now() - hit.at < SIDE_CACHE_TTL_MS) return hit.value;
-  let lastErr;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      const result = await whichSideOnce(lat, lng);
-      // Only cache definite parity answers — 'unknown' may improve as
-      // OSM building data fills in, so let it re-probe.
-      if (result.side === 'odd' || result.side === 'even') {
-        if (sideCache.size >= 5000) sideCache.delete(sideCache.keys().next().value);
-        sideCache.set(key, { at: Date.now(), value: result });
-      }
-      return result;
-    } catch (e) {
-      lastErr = e;
-      // No backoff between attempts: each carries its own 5s [timeout]
-      // ceiling, so 3× = the 15s budget the caller already expects.
-    }
-  }
-  throw lastErr;
+// Since 2026-12-17 the data comes from map/nearby.js: one Overpass query per ~100 m cell (named drivable streets,
+// buildings and address points round it), kept on disk 30 days, tried on two servers with backoff. Before, every
+// check made two Overpass queries of its own against one server with no backoff, and in the 60 days to 12-17 the
+// service log had 205 '[fallback] OSM no-data' lines (128 Overpass 502, 77 timeouts) in 140 cron runs: the side was
+// mostly the parity of the geocoded house number, which is often the house across the street (VoX 12-17: a car
+// outside #12 called odd off #9). A car parked in its usual spots now never waits on Overpass.
+// `signal` bounds the wait on a cache miss (check.js), after which the caller falls back as before.
+export async function whichSide(lat, lng, { signal } = {}) {
+  const near = await fetchNearby(lat, lng, { signal });
+  return sideFromData(near, lat, lng);
 }
 
-async function whichSideOnce(lat, lng) {
-  // Filter to *named* drivable highways — sidewalks/footpaths digitized
-  // parallel to the real street would otherwise win the closest-segment
-  // race when the pin is near a curb.
-  const drivableHighways = '^(residential|primary|secondary|tertiary|unclassified|living_street|trunk|motorway|primary_link|secondary_link|tertiary_link|trunk_link|motorway_link)$';
-  const namedQ = `[out:json][timeout:5];way(around:50,${lat},${lng})[highway~"${drivableHighways}"][name];out geom;`;
+const ROAD_M = 50, HOUSES_M = 80;
 
-  const r0 = await overpass(namedQ);
-  if (!r0.ok) throw new Error(`Overpass ${r0.status}`);
-  const ways = ((await r0.json()).elements || []).filter(e => e.type === 'way' && e.geometry?.length >= 2);
-  if (!ways.length) return { side: 'unknown', error: 'no nearby roads in OSM' };
-
+/**
+ * The car's side from OSM data (pure): the nearest named drivable street segment within ROAD_M, the car's side of it
+ * (cross-product sign), and that street's addressed buildings and address points within HOUSES_M of the foot voting
+ * which side is even. near: map/nearby.js parseNearby's { streets: [{ name, geom, id }], addressed: [{ num, street,
+ * lat, lng }] }. Same result fields as before the cell cache.
+ */
+export function sideFromData(near, lat, lng) {
+  const P = { lat, lng };
   let best = null;
-  for (const way of ways) {
-    const geom = way.geometry.map(n => ({ lat: n.lat, lng: n.lon }));
-    for (let i = 0; i < geom.length - 1; i++) {
-      const A = geom[i], B = geom[i + 1];
-      const r = projectPointToSegment({ lat, lng }, A, B);
-      if (!best || r.dist < best.dist) best = { way, A, B, ...r };
+  for (const st of near?.streets || []) {
+    const g = st.geom;
+    for (let i = 0; i < g.length - 1; i++) {
+      const r = projectPointToSegment(P, g[i], g[i + 1]);
+      const m = haversineMeters(lat, lng, r.foot.lat, r.foot.lng);
+      if (!best || m < best.m) best = { st, A: g[i], B: g[i + 1], m, ...r };
     }
   }
-  if (!best) return { side: 'unknown', error: 'no segments' };
+  if (!best || best.m > ROAD_M) return { side: 'unknown', error: 'no nearby roads in OSM' };
 
-  const cross = crossSign(best.A, best.B, { lat, lng });
-  const offsetM = haversineMeters(lat, lng, best.foot.lat, best.foot.lng);
-
-  // Buildings on this street within ~80m of the foot. Nominatim reverse-
-  // geocode isn't dense enough to distinguish curbs (both perpendicular
-  // probes can return the same near-side house number), so we go to OSM.
-  const wayName = best.way.tags?.name || '';
-  const buildings = [];
-  if (wayName) {
-    // OSM names are public-edit data — escape \ first, then ", then strip
-    // control chars so a malformed way name can't break the literal.
-    const escName = wayName.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
-    const bq = `[out:json][timeout:5];(way(around:80,${best.foot.lat},${best.foot.lng})["building"]["addr:street"="${escName}"];node(around:80,${best.foot.lat},${best.foot.lng})["addr:housenumber"]["addr:street"="${escName}"];);out tags center;`;
-    try {
-      const r = await overpass(bq);
-      if (r.ok) {
-        const j = await r.json();
-        for (const e of j.elements || []) {
-          const c = e.center || (e.lat != null ? { lat: e.lat, lon: e.lon } : null);
-          const hn = e.tags?.['addr:housenumber'];
-          if (!c || !hn) continue;
-          const m = String(hn).match(/(\d+)/);
-          if (!m) continue;
-          buildings.push({ num: parseInt(m[1], 10), lat: c.lat, lng: c.lon });
-        }
-      }
-    } catch {}
-  }
+  const cross = crossSign(best.A, best.B, P);
+  const wayName = best.st.name || '';
+  const f = best.foot;
+  const buildings = (near.addressed || []).filter((b) => b.street === wayName && Number.isFinite(b.num)
+    && haversineMeters(f.lat, f.lng, b.lat, b.lng) <= HOUSES_M);
 
   let leftEven = 0, leftOdd = 0, rightEven = 0, rightOdd = 0;
   const leftBuildings = [], rightBuildings = [];
@@ -120,7 +71,6 @@ async function whichSideOnce(lat, lng) {
     : 'unknown';
 
   // Closest building on each side — for response display.
-  const f = best.foot;
   const nearestOf = (arr) => {
     let bb = null, bd = Infinity;
     for (const b of arr) {
@@ -136,15 +86,15 @@ async function whichSideOnce(lat, lng) {
 
   return {
     side,
-    road_name: wayName || best.way.tags?.ref || 'unknown',
-    perpendicular_offset_m: Math.round(offsetM * 10) / 10,
+    road_name: wayName || 'unknown',
+    perpendicular_offset_m: Math.round(best.m * 10) / 10,
     cross_sign: cross,
     car_house_number: carNum,
     opposite_house_number: oppositeNum,
     buildings_seen: buildings.length,
     side_parity: { left_even: leftEven, left_odd: leftOdd, right_even: rightEven, right_odd: rightOdd },
     even_side: evenSideSign === +1 ? 'left of A→B' : evenSideSign === -1 ? 'right of A→B' : 'unknown',
-    way_id: best.way.id,
+    way_id: best.st.id ?? null,
     segment: { A: best.A, B: best.B, t: best.t, foot: best.foot },
   };
 }
@@ -170,10 +120,6 @@ export function crossSign(A, B, P) {
   return c > 0 ? 1 : c < 0 ? -1 : 0;
 }
 
-// Test hook — flush the side-detection cache so concurrent test cases
-// don't share stale entries. Not exported through the integrations
-// barrel; only used by overpass.test.js directly.
-export function _resetSideCache() { sideCache.clear(); }
 
 export function haversineMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000;

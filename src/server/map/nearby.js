@@ -24,6 +24,7 @@ export const DRIVABLE = '^(residential|primary|secondary|tertiary|unclassified|l
 export const CELL = 1e-3;            // degrees; the cache key rounds to this
 export const FETCH_R = 270;          // metres round the cell centre: the map's 200 + the cell's half-diagonal (~70)
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const CACHE_V = 2;   // 2: address points and way ids (12-17); a file of another version is fetched again
 const ATTEMPT_MS = 45000;            // one Overpass call (it queues before running; 34 s seen)
 const BACKOFF_MS = [0, 5000, 15000];  // three tries, ~2.5 min worst case
 // the tries alternate servers: which public Overpass answers claw changes week to week (11-24: overpass-api.de 406'd
@@ -39,20 +40,30 @@ export function cellOf(lat, lng) {
   return { key: `${cLat.toFixed(3)},${cLng.toFixed(3)}`, lat: +cLat.toFixed(3), lng: +cLng.toFixed(3) };
 }
 
-/** the Overpass query for a radius round (lat, lng) */
+/** the Overpass query for a radius round (lat, lng): named drivable streets, buildings, and address points (OSM
+ *  often has a house number on a node, not on its building; whichSide counted both before the cell cache) */
 export function nearbyQuery(lat, lng, R) {
-  return `[out:json][timeout:25];(way(around:${R},${lat},${lng})[highway~"${DRIVABLE}"][name];way(around:${R},${lat},${lng})["building"];);out geom;`;
+  return `[out:json][timeout:25];(way(around:${R},${lat},${lng})[highway~"${DRIVABLE}"][name];way(around:${R},${lat},${lng})["building"];`
+    + `node(around:${R},${lat},${lng})["addr:housenumber"]["addr:street"];);out geom;`;
 }
 
-/** Overpass JSON -> { streets: [{ name, geom }], buildings: [{ outline }], addressed: [{ num, street, lat, lng }] } */
+/** Overpass JSON -> { streets: [{ name, geom, id }], buildings: [{ outline }], addressed: [{ num, street, lat, lng }] }
+ *  (addressed: buildings' centroids and address points) */
 export function parseNearby(json) {
   const streets = [], buildings = [], addressed = [];
   for (const e of json?.elements || []) {
+    if (e.type === 'node') {
+      const m = String(e.tags?.['addr:housenumber'] || '').match(/^(\d+)/);
+      if (m && e.tags?.['addr:street'] && Number.isFinite(e.lat) && Number.isFinite(e.lon)) {
+        addressed.push({ num: parseInt(m[1], 10), street: e.tags['addr:street'], lat: e.lat, lng: e.lon });
+      }
+      continue;
+    }
     if (e.type !== 'way' || !Array.isArray(e.geometry) || e.geometry.length < 2) continue;
     const geom = e.geometry.filter((n) => n && Number.isFinite(n.lat) && Number.isFinite(n.lon)).map((n) => ({ lat: n.lat, lng: n.lon }));
     if (geom.length < 2) continue;
     const t = e.tags || {};
-    if (t.highway) { if (t.name) streets.push({ name: t.name, geom }); continue; }
+    if (t.highway) { if (t.name) streets.push({ name: t.name, geom, id: e.id ?? null }); continue; }
     if (!t.building) continue;
     buildings.push({ outline: geom });
     const m = String(t['addr:housenumber'] || '').match(/^(\d+)/);
@@ -69,7 +80,7 @@ export function parseNearby(json) {
 function readDisk(key) {
   try {
     const j = JSON.parse(readFileSync(join(CACHE_DIR, `${key}.json`), 'utf8'));
-    return j && Date.now() - j.at < TTL_MS ? j : null;
+    return j && j.v === CACHE_V && Date.now() - j.at < TTL_MS ? j : null;
   } catch { return null; }
 }
 /** delete cache files past their TTL (and stray temp files), at most once a day */
@@ -90,13 +101,19 @@ function writeDisk(key, value) {
   try {
     mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
     const f = join(CACHE_DIR, `${key}.json`), tmp = `${f}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ at: Date.now(), value }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ v: CACHE_V, at: Date.now(), value }), { mode: 0o600 });
     renameSync(tmp, f);
   } catch (e) { console.warn(`[map] cache write failed: ${e.code || 'error'}`); }
   pruneDisk();
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// a backoff the signal cuts short (the caller's budget must not wait out a 15 s pause)
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  if (signal?.aborted) return rej(signal.reason);
+  const t = setTimeout(() => { signal?.removeEventListener('abort', stop); res(); }, ms);
+  const stop = () => { clearTimeout(t); rej(signal.reason); };
+  signal?.addEventListener('abort', stop, { once: true });
+});
 
 /**
  * the OSM data round (lat, lng), from the cell cache or Overpass. `signal` stops the tries (between and during).
@@ -112,7 +129,7 @@ export async function fetchNearby(lat, lng, { signal, fetch: f = globalThis.fetc
   let last;
   for (const [k, back] of BACKOFF_MS.entries()) {
     const url = `${ENDPOINTS[k % ENDPOINTS.length]}?data=${data}`;
-    if (back) await wait(back);
+    if (back) await wait(back, signal);
     signal?.throwIfAborted();
     try {
       const timeout = AbortSignal.timeout(ATTEMPT_MS);

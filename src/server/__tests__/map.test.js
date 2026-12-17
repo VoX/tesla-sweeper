@@ -13,9 +13,9 @@ afterAll(() => rmSync(DATA, { recursive: true, force: true }));
 const { curbsNear, curbStatus, blockAround } = await import('../map/sides.js');
 const { streetKey, sameAddress, scheduleCurbs, _resetScheduleCache } = await import('../map/schedule.js');
 const { parseNearby, cellOf, fetchNearby, pruneDisk, _resetNearbyCache, CACHE_DIR } = await import('../map/nearby.js');
-const { pickCurbs, pickLines, buildMoveMap } = await import('../map/index.js');
+const { markOwn, buildMoveMap } = await import('../map/index.js');
 const { moveMapSvg, svgToPng, offsetLine, COLORS, PALE } = await import('../map/render.js');
-const { sendMoveDM, picksBlock, mapTitles } = await import('../map/dm.js');
+const { sendMoveDM, MAP_CAPTION, mapTitles } = await import('../map/dm.js');
 const { postSlackDMWithImage } = await import('../integrations/slack.js');
 const { crossSign } = await import('../integrations/overpass.js');
 const { parseSweepFlags } = await import('../integrations/recollect.js');
@@ -174,7 +174,8 @@ describe('schedule: Recollect per curb', () => {
 describe('nearby: Overpass, its cell cache and retries', () => {
   const answer = {
     elements: [
-      { type: 'way', tags: { highway: 'residential', name: 'Elm Street' }, geometry: [{ lat: 1, lon: 2 }, { lat: 1, lon: 3 }] },
+      { type: 'way', id: 5, tags: { highway: 'residential', name: 'Elm Street' }, geometry: [{ lat: 1, lon: 2 }, { lat: 1, lon: 3 }] },
+      { type: 'node', lat: 1.5, lon: 2.5, tags: { 'addr:housenumber': '7', 'addr:street': 'Elm Street' } },
       { type: 'way', tags: { highway: 'service' }, geometry: [{ lat: 1, lon: 2 }, { lat: 1, lon: 3 }] },
       { type: 'way', tags: { building: 'yes', 'addr:housenumber': '12A', 'addr:street': 'Elm Street' },
         geometry: [{ lat: 0, lon: 0 }, { lat: 0, lon: 2 }, { lat: 2, lon: 2 }, { lat: 2, lon: 0 }, { lat: 0, lon: 0 }] },
@@ -186,7 +187,8 @@ describe('nearby: Overpass, its cell cache and retries', () => {
     const v = parseNearby(answer);
     expect(v.streets).toHaveLength(1);
     expect(v.buildings).toHaveLength(1);
-    expect(v.addressed).toEqual([{ num: 12, street: 'Elm Street', lat: 1, lng: 1 }]);
+    expect(v.streets[0].id).toBe(5);
+    expect(v.addressed).toEqual([{ num: 7, street: 'Elm Street', lat: 1.5, lng: 2.5 }, { num: 12, street: 'Elm Street', lat: 1, lng: 1 }]);
   });
 
   it('retries a busy server with backoff, then caches the cell on disk', async () => {
@@ -242,21 +244,10 @@ describe('nearby: Overpass, its cell cache and retries', () => {
 describe('picks, render and the whole map', () => {
   const sched = (street, parity, status, distM, date = null) => ({ street, parity, status, distM, next: date ? { date } : null, rep: { num: 1 }, ways: [] });
 
-  it('the car\'s own curb is only the nearest block of its street and side; another block of it can be picked', () => {
-    const near = sched('Elm Street', 'even', 'sweep', 5), far = sched('Elm Street', 'even', 'clear', 60);
-    const { picks, curbs } = pickCurbs([near, far], { carStreet: 'Elm Street', carSide: 'even' });
-    expect(curbs.map((c) => c.own)).toEqual([true, false]);
-    expect(picks).toEqual([far]);
-  });
-
-  it('picks clear curbs only, nearest first, never the car\'s own, at most three', () => {
-    const all = [sched('Elm Street', 'odd', 'sweep', 5), sched('Elm Street', 'even', 'clear', 5, '2026-07-20'),
-      sched('Oak Street', 'odd', 'soon', 10), sched('Oak Street', 'even', 'clear', 30), sched('Ash Street', 'odd', 'clear', 20),
-      sched('Ash Street', 'even', 'clear', 40)];
-    const { picks, curbs } = pickCurbs(all, { carStreet: 'Elm Street', carSide: 'even' });
-    expect(picks.map((c) => `${c.street} ${c.parity}`)).toEqual(['Ash Street odd', 'Oak Street even', 'Ash Street even']);
-    expect(curbs.filter((c) => c.own).map((c) => c.parity)).toEqual(['even']);
-    expect(pickLines(picks)[0]).toBe('1. Ash Street, odd side near #1 (~20 m): no sweeping in the next 30 days');
+  it('marks only the nearest block of the car\'s street and side as its own', () => {
+    const near = sched('Elm Street', 'even', 'sweep', 5), far = sched('Elm Street', 'even', 'clear', 60), odd = sched('Elm Street', 'odd', 'clear', 5);
+    expect(markOwn([far, near, odd], { carStreet: 'Elm Street', carSide: 'even' }).map((c) => c.own)).toEqual([false, true, false]);
+    expect(markOwn([near], {}).map((c) => c.own)).toEqual([false]);
   });
 
   it('offsets to the left of the direction of travel (+) in screen terms', () => {
@@ -264,7 +255,7 @@ describe('picks, render and the whole map', () => {
     expect(offsetLine([[0, 0], [10, 0]], 5)[0][1]).toBeCloseTo(-5);
   });
 
-  it('builds a PNG with a badge per pick from injected OSM and schedules', async () => {
+  it('builds a PNG from injected OSM and schedules, the car\'s curb bold', async () => {
     const w = [{ lat: LAT, lng: -71.102 }, { lat: LAT, lng: -71.098 }];
     const bld = [1, 3, 5].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + N, lng: -71.101 + i * 0.001 }))
       .concat([2, 4, 6].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + S, lng: -71.101 + i * 0.001 })));
@@ -273,7 +264,6 @@ describe('picks, render and the whole map', () => {
     const r = await buildMoveMap({ lat: LAT - 0.00005, lng: -71.1, todayET: '2026-07-01', pastNoon: true, carStreet: 'Elm Street', carSide: 'even', title: 'T' },
       { fetchNearby: async () => near, scheduleCurbs });
     expect(scheduleCurbs.mock.calls[0][1]).toMatchObject({ today: '2026-07-01', from: '2026-07-02' });
-    expect(r.lines).toEqual(['1. Elm Street, odd side near #3 (~10 m): no sweeping in the next 30 days']);
     // the car's curb (even, red) bold in the full colour; the other side in the pale one
     // (curbs are <path>s; the legend's swatches are <line>s in the same colours)
     const curbPath = (col, w) => new RegExp(`<path [^>]*stroke="${col}" stroke-width="${w}"`).test(r.svg);
@@ -281,7 +271,7 @@ describe('picks, render and the whole map', () => {
     expect(curbPath(PALE.clear, 5)).toBe(true);
     expect(curbPath(COLORS.clear, 7)).toBe(false);
     expect([...r.png.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    expect(r.svg).toContain('>1</text>');
+    expect(r.curbs.filter((c) => c.own).map((c) => c.parity)).toEqual(['even']);
     expect(r.svg).toContain('OpenStreetMap contributors');
   });
 
@@ -296,9 +286,9 @@ describe('the DM: text first, then the map under it', () => {
   const out = Object.defineProperty({ sub_id: 's1', slack_user_id: 'U1', vehicle_name: 'Kittla', car_side: 'even' }, 'loc',
     { value: { lat: LAT, lng: -71.1, street: 'Elm Street' }, enumerable: false });
   const base = { out, text: ':broom: *Move to ODD by Wed night.*', event: { date: '2026-07-03', time: '8:00 AM - 12:00 PM' }, todayET: '2026-07-01', pastNoon: true };
-  const map = { png: Buffer.from('png'), lines: ['1. Oak Street, odd side (~20 m): next sweep Fri, Jul 10'] };
+  const map = { png: Buffer.from('png') };
 
-  it('sends the DM as before, then the map with the numbered curbs', async () => {
+  it('sends the DM as before, then the map with its caption', async () => {
     const order = [];
     const postSlackDM = vi.fn(async () => { order.push('text'); return { ok: true }; });
     const postSlackDMWithImage = vi.fn(async () => { order.push('map'); return { ok: true }; });
@@ -309,7 +299,7 @@ describe('the DM: text first, then the map under it', () => {
     expect(postSlackDM).toHaveBeenCalledWith('U1', base.text);
     const [user, text, png] = postSlackDMWithImage.mock.calls[0];
     expect(user).toBe('U1');
-    expect(text).toContain('Oak Street, odd side');
+    expect(text).toBe(MAP_CAPTION);
     expect(png).toBe(map.png);
     expect(buildMoveMap.mock.calls[0][0]).toMatchObject({ pastNoon: true, carStreet: 'Elm St', carSide: 'even', title: 'Where to move Kittla' });
   });
@@ -344,9 +334,9 @@ describe('the DM: text first, then the map under it', () => {
     expect(buildMoveMap).not.toHaveBeenCalled();
   });
 
-  it('titles and an empty list read right', () => {
-    expect(mapTitles('Kittla', { date: '2026-07-01', time: '8:00 AM - 12:00 PM' }, '2026-07-01').subtitle).toContain('sweeps today, 8:00 AM');
-    expect(picksBlock([])).toContain('No clear curb nearby');
+  it('titles read right', () => {
+    expect(mapTitles('Kittla', { date: '2026-07-01', time: '8:00 AM - 12:00 PM' }, '2026-07-01').subtitle).toBe('Your curb sweeps today, 8:00 AM - 12:00 PM. Your curb is the bold one.');
+    expect(mapTitles('Kittla', null, '2026-07-01').title).toBe('Where to move Kittla');
   });
 });
 

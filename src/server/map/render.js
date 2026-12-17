@@ -2,17 +2,16 @@
 // way. Buildings in a light fill, the streets white on a grey casing, and each scheduled curb (map/schedule.js) as a
 // coloured line set off the street on its own side: green clear, amber soon, red today / tomorrow, grey unknown; the
 // car's own curb in the full colour and thicker, every other curb in a paler one (VoX 12-17). The car is a pin.
-// A curb is the block its schedule belongs to (map/sides.js). The numbered curbs (the DM's list) get a badge beside
-// the curb, kept clear of the car and of each other. Street names run along their street and are left out where
-// they would collide. OSM attribution in the corner.
+// A curb is the block its schedule belongs to (map/sides.js). Street names run along their street and are left out
+// where they would collide. OSM attribution in the corner. (Numbered picks were dropped, VoX 12-17.)
 //
 // resvg is a native module, loaded on first use (svgToPng): a missing or broken binding fails the map, which the DM
 // survives, instead of failing the server's import of the cron.
 
-// muted (VoX 12-17: 'a little more muted'): FULL for the car's own curb and the numbered badges, PALE for the rest
+// muted (VoX 12-17: 'a little more muted'): FULL for the car's own curb, PALE for the rest
 export const COLORS = { clear: '#3d8f5a', soon: '#c99a3a', sweep: '#bf4a43', unknown: '#8d959e' };
 export const PALE = { clear: '#8fbf9d', soon: '#dcc08a', sweep: '#d99590', unknown: '#b9bec4' };
-const ROAD = 14, CASING = 18, CURB_OFF = 10.5, CURB_W = 5, BADGE_OFF = 24, BG = '#f3f0e8';
+const ROAD = 14, CASING = 18, CURB_OFF = 10.5, CURB_W = 5, BG = '#f3f0e8';
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /** a projection centred on the car: lat/lng -> px (north up), `size` px across 2R metres */
@@ -62,15 +61,13 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
   for (const s of streets) L.push(`<path d="${path(s.geom.map(P))}" fill="none" stroke="#b9b3a6" stroke-width="${CASING}" stroke-linecap="round" stroke-linejoin="round"/>`);
   for (const s of streets) L.push(`<path d="${path(s.geom.map(P))}" fill="none" stroke="#ffffff" stroke-width="${ROAD}" stroke-linecap="round" stroke-linejoin="round"/>`);
 
-  // the curbs (each its block); numbered ones collect badge candidates along it
-  const avoid = [C, [C[0], C[1] - 27]];   // points a badge or a label keeps clear of (the pin's tip and head first)
-  const badges = [];
+  // the curbs (each its block)
+  const avoid = [C, [C[0], C[1] - 27]];   // points a label keeps clear of (the pin's tip and head)
   for (const c of curbs) {
-    const col = COLORS[c.status] || COLORS.unknown, rep = P(c.rep), cands = [];
+    const col = COLORS[c.status] || COLORS.unknown;
     for (const w of c.ways) {
       const pts = densify(w.geom.map(P)), nrm = leftNormals(pts);
       const seg = pts.map((p, i) => [p[0] + nrm[i][0] * CURB_OFF * w.sign, p[1] + nrm[i][1] * CURB_OFF * w.sign]);
-      if (c.n != null) pts.forEach((p, i) => cands.push([p[0] + nrm[i][0] * BADGE_OFF * w.sign, p[1] + nrm[i][1] * BADGE_OFF * w.sign]));
       if (c.own) {
         // the car's curb: full colour, thicker, with a thin dark edge so it reads against a pale neighbour
         L.push(`<path d="${path(seg)}" fill="none" stroke="#2b2b2b" stroke-width="${CURB_W + 4}" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>`);
@@ -79,27 +76,14 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
         L.push(`<path d="${path(seg)}" fill="none" stroke="${PALE[c.status] || PALE.unknown}" stroke-width="${CURB_W}" stroke-linecap="round" stroke-linejoin="round"/>`);
       }
     }
-    if (c.n != null && cands.length) badges.push({ c, col, cands, rep });
-  }
-  // badges in list order: the candidate nearest the curb's address that keeps clear of the car and earlier badges
-  const placedBadges = [];
-  for (const b of badges.sort((x, y) => x.c.n - y.c.n)) {
-    const inside = b.cands.filter((p) => p[0] > 16 && p[0] < size - 16 && p[1] > 70 && p[1] < size - 130);
-    const pool = (inside.length ? inside : b.cands).sort((p, q) => Math.hypot(p[0] - b.rep[0], p[1] - b.rep[1]) - Math.hypot(q[0] - b.rep[0], q[1] - b.rep[1]));
-    const at = pool.find((p) => far(p, avoid.slice(0, 2), 30) && far(p, placedBadges, 30)) || pool[0];
-    placedBadges.push(at);
-    avoid.push(at);
-    L.push(`<circle cx="${at[0].toFixed(1)}" cy="${at[1].toFixed(1)}" r="11" fill="${b.col}" stroke="#ffffff" stroke-width="2.5"/>`);
-    L.push(`<text x="${at[0].toFixed(1)}" y="${(at[1] + 4.5).toFixed(1)}" font-size="13" font-weight="bold" text-anchor="middle" fill="#ffffff">${b.c.n}</text>`);
   }
 
   // street names along their longest way, at the first spot (from the middle out) clear of everything placed
   const labelPts = [];
   const byName = new Map();
   for (const s of streets) { const px = s.geom.map(P); const len = px.reduce((a, p, i) => (i ? a + Math.hypot(p[0] - px[i - 1][0], p[1] - px[i - 1][1]) : 0), 0); if (!byName.has(s.name) || byName.get(s.name).len < len) byName.set(s.name, { px, len }); }
-  // the picked curbs' streets first (the DM names them), then the car's, then the rest longest first
-  const first = new Map(curbs.filter((c) => c.n != null).map((c) => [c.street, c.n]));
-  for (const c of curbs) if (c.own && !first.has(c.street)) first.set(c.street, 99);
+  // the car's street first, then the rest longest first
+  const first = new Map(curbs.filter((c) => c.own).map((c) => [c.street, 0]));
   const names = [...byName].sort((a, b) => (first.get(a[0]) ?? 1e9) - (first.get(b[0]) ?? 1e9) || b[1].len - a[1].len);
   // boxes a label stays out of: the legend and the scale bar (drawn after, on top)
   const legTop = size - 16 - 5 * 19 - 10;

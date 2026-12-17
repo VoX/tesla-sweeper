@@ -22,7 +22,12 @@ async function nearestSameSideAddress(houseNum, street) {
   return null;
 }
 
-export async function runSweepCheck({ address, today_date, past_noon = false, lat, lng, city }) {
+// how long the side may wait on Overpass when its cell is not cached: a person on the route waits 45 s; the cron and
+// the /sweep command (nobody watching a page) pass more (cron.js), since a first check in a new area during an
+// Overpass slowdown otherwise falls back to the geocoded house number's parity (59 s for a cold cell on 12-17)
+const SIDE_WAIT_MS = 45000;
+
+export async function runSweepCheck({ address, today_date, past_noon = false, lat, lng, city, sideWaitMs = SIDE_WAIT_MS }) {
   // The geocoded city is the only reliable signal the car is parked OUTSIDE
   // Somerville — Recollect's suggest can fuzzy-match a same-named street in
   // another town, so short-circuit before we ever query it.
@@ -65,7 +70,8 @@ export async function runSweepCheck({ address, today_date, past_noon = false, la
   let sideSource = null;
   let sideDetection = null;
   try {
-    sideDetection = await whichSide(lat, lng);
+    // a cache miss waits on Overpass at most sideWaitMs (map/nearby.js tries two servers with backoff)
+    sideDetection = await whichSide(lat, lng, { signal: AbortSignal.timeout(sideWaitMs) });
     if (sideDetection.side === 'odd' || sideDetection.side === 'even') {
       carSide = sideDetection.side;
       sideSource = 'osm';
