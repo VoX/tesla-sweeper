@@ -11,7 +11,7 @@
     "dev": "concurrently -k -n srv,cli \"npm:dev -w @tesla-sweeper/server\" \"npm:dev -w @tesla-sweeper/client\"",
     "build": "npm run build -w @tesla-sweeper/client",
     "start": "npm run start -w @tesla-sweeper/server",
-    "test": "npm test --workspaces --if-present"
+    "test": "vitest run"
   },
   "devDependencies": {
     "concurrently": "^9.0.0",
