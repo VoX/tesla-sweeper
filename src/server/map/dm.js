@@ -14,7 +14,7 @@ export const MAP_BUDGET_MS = 150000;   // Overpass's three tries (~2.5 min worst
 export const mapEnabled = () => process.env.SWEEPER_MOVE_MAP !== '0';
 
 /** the map message's text: what the colours mean (the image's legend says it too, but a notification shows only text) */
-export const MAP_CAPTION = ':world_map: Nearby curbs by their next sweep: green none for 5+ days, amber in 2-4 days, red today or tomorrow. Your curb is the bold one.';
+export const MAP_CAPTION = ':world_map: Nearby curbs by their next sweep: red within 48 hours, yellow the next one after that, green later. Your curb is the bold one.';
 
 /** the map's title and subtitle for a DM about `event` ({ date, time }) on the car's curb */
 export function mapTitles(vehicleName, event, todayET) {

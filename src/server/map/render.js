@@ -1,6 +1,7 @@
 // The move map as SVG, then PNG (resvg, system fonts: DejaVu Sans). North up, the car in the middle, R metres each
 // way. Buildings in a light fill, the streets white on a grey casing, and each scheduled curb (map/schedule.js) as a
-// coloured line set off the street on its own side: green clear, amber soon, red today / tomorrow, grey unknown; the
+// coloured line set off the street on its own side by its band (index.js bandCurbs): red a sweep within 48 hours,
+// yellow the next sweep date after those, green later or none, grey unknown; the
 // car's own curb in the full colour and thicker, every other curb in a paler one (VoX 12-17). The car is a pin.
 // A curb is the block its schedule belongs to (map/sides.js). Street names run along their street and are left out
 // where they would collide. OSM attribution in the corner. (Numbered picks were dropped, VoX 12-17.)
@@ -9,8 +10,8 @@
 // survives, instead of failing the server's import of the cron.
 
 // muted (VoX 12-17: 'a little more muted'): FULL for the car's own curb, PALE for the rest
-export const COLORS = { clear: '#3d8f5a', soon: '#c99a3a', sweep: '#bf4a43', unknown: '#8d959e' };
-export const PALE = { clear: '#8fbf9d', soon: '#dcc08a', sweep: '#d99590', unknown: '#b9bec4' };
+export const COLORS = { later: '#3d8f5a', next: '#c99a3a', sweep: '#bf4a43', unknown: '#8d959e' };
+export const PALE = { later: '#8fbf9d', next: '#dcc08a', sweep: '#d99590', unknown: '#b9bec4' };
 const ROAD = 14, CASING = 18, CURB_OFF = 10.5, CURB_W = 5, BG = '#f3f0e8';
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -52,7 +53,7 @@ const far = (p, list, d) => list.every((q) => Math.hypot(p[0] - q[0], p[1] - q[1
  * { car, R, size, streets, buildings, curbs (scheduled, with n: the list number or null), title, subtitle }
  * -> the SVG text
  */
-export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs, title = '', subtitle = '' }) {
+export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs, title = '', subtitle = '', nextLabel = 'the next sweep after that' }) {
   const P = projector(car, R, size), mPerPx = (2 * R) / size, C = P(car);
   const L = [];
   L.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" font-family="DejaVu Sans">`);
@@ -64,7 +65,7 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
   // the curbs (each its block)
   const avoid = [C, [C[0], C[1] - 27]];   // points a label keeps clear of (the pin's tip and head)
   for (const c of curbs) {
-    const col = COLORS[c.status] || COLORS.unknown;
+    const col = COLORS[c.band] || COLORS.unknown;
     for (const w of c.ways) {
       const pts = densify(w.geom.map(P)), nrm = leftNormals(pts);
       const seg = pts.map((p, i) => [p[0] + nrm[i][0] * CURB_OFF * w.sign, p[1] + nrm[i][1] * CURB_OFF * w.sign]);
@@ -73,7 +74,7 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
         L.push(`<path d="${path(seg)}" fill="none" stroke="#2b2b2b" stroke-width="${CURB_W + 4}" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>`);
         L.push(`<path d="${path(seg)}" fill="none" stroke="${col}" stroke-width="${CURB_W + 2}" stroke-linecap="round" stroke-linejoin="round"/>`);
       } else {
-        L.push(`<path d="${path(seg)}" fill="none" stroke="${PALE[c.status] || PALE.unknown}" stroke-width="${CURB_W}" stroke-linecap="round" stroke-linejoin="round"/>`);
+        L.push(`<path d="${path(seg)}" fill="none" stroke="${PALE[c.band] || PALE.unknown}" stroke-width="${CURB_W}" stroke-linecap="round" stroke-linejoin="round"/>`);
       }
     }
   }
@@ -116,7 +117,7 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
   // title, legend, scale, attribution
   if (title) L.push(`<rect x="0" y="0" width="${size}" height="${subtitle ? 56 : 36}" fill="#ffffff" opacity="0.94"/><text x="14" y="24" font-size="18" font-weight="bold" fill="#1d1d1f">${esc(title)}</text>`);
   if (subtitle) L.push(`<text x="14" y="45" font-size="12.5" fill="#555">${esc(subtitle)}</text>`);
-  const lg = [['clear', 'no sweeping for 5+ days'], ['soon', 'sweeping in 2-4 days'], ['sweep', 'sweeping today / tomorrow'], ['unknown', 'schedule unknown']];
+  const lg = [['sweep', 'sweeping within 48 hours'], ['next', esc(nextLabel)], ['later', 'later, or none in 30 days'], ['unknown', 'schedule unknown']];
   const ly = size - 16 - (lg.length + 1) * 19;
   L.push(`<rect x="10" y="${ly - 10}" width="236" height="${(lg.length + 1) * 19 + 14}" rx="6" fill="#ffffff" opacity="0.94"/>`);
   lg.forEach(([k, t], i) => { const y = ly + i * 19; L.push(`<line x1="20" y1="${y + 4}" x2="34" y2="${y + 4}" stroke="${PALE[k]}" stroke-width="5" stroke-linecap="round"/><line x1="36" y1="${y + 4}" x2="50" y2="${y + 4}" stroke="${COLORS[k]}" stroke-width="7" stroke-linecap="round"/><text x="58" y="${y + 8}" font-size="12" fill="#333">${t}</text>`); });

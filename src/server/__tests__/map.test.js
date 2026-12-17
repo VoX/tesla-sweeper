@@ -10,10 +10,10 @@ process.env.SWEEPER_DATA_DIR = DATA;          // the Overpass disk cache and the
 process.env.SLACK_BOT_TOKEN = 'xoxb-test';    // botToken()'s env fallback
 afterAll(() => rmSync(DATA, { recursive: true, force: true }));
 
-const { curbsNear, curbStatus, blockAround } = await import('../map/sides.js');
+const { curbsNear, blockAround } = await import('../map/sides.js');
 const { streetKey, sameAddress, scheduleCurbs, _resetScheduleCache } = await import('../map/schedule.js');
 const { parseNearby, cellOf, fetchNearby, pruneDisk, _resetNearbyCache, CACHE_DIR } = await import('../map/nearby.js');
-const { markOwn, buildMoveMap } = await import('../map/index.js');
+const { markOwn, buildMoveMap, bandCurbs, etInstant, startHour } = await import('../map/index.js');
 const { moveMapSvg, svgToPng, offsetLine, COLORS, PALE } = await import('../map/render.js');
 const { sendMoveDM, MAP_CAPTION, mapTitles } = await import('../map/dm.js');
 const { postSlackDMWithImage } = await import('../integrations/slack.js');
@@ -116,14 +116,6 @@ describe('sides: curbs per way', () => {
     expect((g.at(-1).lng - g[0].lng) * 111320 * Math.cos(LAT * Math.PI / 180)).toBeCloseTo(240, 0);
   });
 
-  it('curbStatus: today and tomorrow are sweep, 2-4 days soon, else clear', () => {
-    expect(curbStatus('2026-07-01', '2026-07-01')).toBe('sweep');
-    expect(curbStatus('2026-07-02', '2026-07-01')).toBe('sweep');
-    expect(curbStatus('2026-07-03', '2026-07-01')).toBe('soon');
-    expect(curbStatus('2026-07-05', '2026-07-01')).toBe('soon');
-    expect(curbStatus('2026-07-06', '2026-07-01')).toBe('clear');
-    expect(curbStatus(null, '2026-07-01')).toBe('clear');
-  });
 });
 
 describe('schedule: Recollect per curb', () => {
@@ -151,7 +143,7 @@ describe('schedule: Recollect per curb', () => {
       { today: '2026-07-01', from: '2026-07-02', deps });
     expect(even.place).toBe('22 Beech St, Somerville');
     expect(even.next.date).toBe('2026-07-09');       // the 07-01 sweep is before `from` (past noon)
-    expect(even.status).toBe('clear');
+    expect(even.status).toBe('known');
     expect(odd.status).toBe('unknown');               // no odd number near 21 is indexed
     expect(events.mock.calls[0].slice(1)).toEqual(['2026-07-01', '2026-08-15']);   // 45 days from today
     // the next day, a later window: from the cache (keyed by address), and an event past from + 30 does not count
@@ -244,6 +236,24 @@ describe('nearby: Overpass, its cell cache and retries', () => {
 describe('picks, render and the whole map', () => {
   const sched = (street, parity, status, distM, date = null) => ({ street, parity, status, distM, next: date ? { date } : null, rep: { num: 1 }, ways: [] });
 
+  it('bands: red within 48 h of the 8 AM start, yellow the earliest date after, green later or none, grey unknown', () => {
+    const now = new Date('2026-07-01T16:00:00Z');   // noon EDT
+    const at = (date, time = '8:00 AM - 12:00 PM') => ({ date, time });
+    const c = (next, status = 'known') => ({ street: 'S', parity: 'odd', distM: 1, rep: { num: 1 }, ways: [], status, next });
+    const { curbs, nextUp } = bandCurbs([c(at('2026-07-03')), c(at('2026-07-04')), c(at('2026-07-09')), c(at('2026-07-04')), c(null), c(null, 'unknown')], now);
+    expect(curbs.map((x) => x.band)).toEqual(['sweep', 'next', 'later', 'next', 'later', 'unknown']);   // 07-03 8 AM is 44 h away
+    expect(nextUp).toBe('2026-07-04');
+    expect(bandCurbs([c(at('2026-07-03', '10:00 AM - 12:00 PM'))], now).curbs[0].band).toBe('sweep');   // 46 h
+    expect(bandCurbs([c(at('2026-07-03', '1:00 PM - 3:00 PM'))], now).curbs[0].band).toBe('next');      // 49 h: the start hour counts
+    expect(bandCurbs([c(null)], now).nextUp).toBe(null);
+  });
+
+  it('places a sweep\'s start in Eastern time, summer or winter', () => {
+    expect(etInstant('2026-12-25', 8).toISOString()).toBe('2026-12-25T13:00:00.000Z');
+    expect(etInstant('2026-07-03', 8).toISOString()).toBe('2026-07-03T12:00:00.000Z');
+    expect([startHour('8:00 AM - 12:00 PM'), startHour('12:00 PM - 2:00 PM'), startHour('?')]).toEqual([8, 12, 8]);
+  });
+
   it('marks only the nearest block of the car\'s street and side as its own', () => {
     const near = sched('Elm Street', 'even', 'sweep', 5), far = sched('Elm Street', 'even', 'clear', 60), odd = sched('Elm Street', 'odd', 'clear', 5);
     expect(markOwn([far, near, odd], { carStreet: 'Elm Street', carSide: 'even' }).map((c) => c.own)).toEqual([false, true, false]);
@@ -260,16 +270,18 @@ describe('picks, render and the whole map', () => {
     const bld = [1, 3, 5].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + N, lng: -71.101 + i * 0.001 }))
       .concat([2, 4, 6].map((num, i) => ({ num, street: 'Elm Street', lat: LAT + S, lng: -71.101 + i * 0.001 })));
     const near = { streets: [{ name: 'Elm Street', geom: w }], buildings: [], addressed: bld };
-    const scheduleCurbs = vi.fn(async (curbs) => curbs.map((c) => ({ ...c, status: c.parity === 'odd' ? 'clear' : 'sweep', next: null })));
-    const r = await buildMoveMap({ lat: LAT - 0.00005, lng: -71.1, todayET: '2026-07-01', pastNoon: true, carStreet: 'Elm Street', carSide: 'even', title: 'T' },
+    // even sweeps tomorrow morning (red), odd has nothing scheduled (green)
+    const scheduleCurbs = vi.fn(async (curbs) => curbs.map((c) => ({ ...c, status: 'known',
+      next: c.parity === 'even' ? { date: '2026-07-02', time: '8:00 AM - 12:00 PM' } : null })));
+    const r = await buildMoveMap({ lat: LAT - 0.00005, lng: -71.1, todayET: '2026-07-01', pastNoon: true, carStreet: 'Elm Street', carSide: 'even', title: 'T', now: new Date('2026-07-01T16:00:00Z') },
       { fetchNearby: async () => near, scheduleCurbs });
     expect(scheduleCurbs.mock.calls[0][1]).toMatchObject({ today: '2026-07-01', from: '2026-07-02' });
     // the car's curb (even, red) bold in the full colour; the other side in the pale one
     // (curbs are <path>s; the legend's swatches are <line>s in the same colours)
     const curbPath = (col, w) => new RegExp(`<path [^>]*stroke="${col}" stroke-width="${w}"`).test(r.svg);
     expect(curbPath(COLORS.sweep, 7)).toBe(true);
-    expect(curbPath(PALE.clear, 5)).toBe(true);
-    expect(curbPath(COLORS.clear, 7)).toBe(false);
+    expect(curbPath(PALE.later, 5)).toBe(true);
+    expect(curbPath(COLORS.later, 7)).toBe(false);
     expect([...r.png.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     expect(r.curbs.filter((c) => c.own).map((c) => c.parity)).toEqual(['even']);
     expect(r.svg).toContain('OpenStreetMap contributors');

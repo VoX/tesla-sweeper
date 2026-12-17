@@ -7,7 +7,6 @@
 // same-parity numbers (+-2, +-4, +-6), as check.js nearestSameSideAddress does for the car's own address.
 // Cached 7 days per address, fetched for 45 days ahead and filtered at read time: schedules are set for the season.
 import { suggestAddress, fetchSweepEvents, parseSweepFlags } from '../integrations/recollect.js';
-import { curbStatus } from './sides.js';
 
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const OFFSETS = [0, 2, -2, 4, -4, 6, -6];
@@ -50,8 +49,8 @@ async function eventsFor(num, street, today, deps, signal) {
 }
 
 /**
- * curbs (map/sides.js) -> the same curbs with next: { date, time } | null, status ('sweep' | 'soon' | 'clear' |
- * 'unknown') and place (the Recollect address used). Events before `from` do not count (the cron passes tomorrow
+ * curbs (map/sides.js) -> the same curbs with next: { date, time } | null (the curb's next sweep), status ('known' |
+ * 'unknown': whether Recollect knows a house on it) and place (the Recollect address used); index.js bandCurbs colours them. Events before `from` do not count (the cron passes tomorrow
  * after noon: the day's 8 AM - 12 PM sweep is over) or after from + 30. Status is counted from `today`. At most
  * `limit` curbs are looked up, nearest first, 3 at a time; `signal` stops the lookups (the DM's map budget).
  */
@@ -67,7 +66,7 @@ export async function scheduleCurbs(curbs, { today, from = today, limit = 10, si
         if (!got) { out[k] = { ...c, next: null, status: 'unknown', place: null }; continue; }
         const last = addDays(from, WINDOW_DAYS);
         const mine = got.events.filter((e) => (e.side === c.parity || e.side === 'both') && e.date >= from && e.date <= last).sort((a, b) => (a.date < b.date ? -1 : 1));
-        out[k] = { ...c, next: mine[0] ? { date: mine[0].date, time: mine[0].time } : null, status: curbStatus(mine[0]?.date, today), place: got.name };
+        out[k] = { ...c, next: mine[0] ? { date: mine[0].date, time: mine[0].time } : null, status: 'known', place: got.name };
       } catch (e) {
         if (signal?.aborted) throw e;
         out[k] = { ...c, next: null, status: 'unknown', place: null, error: e.message };

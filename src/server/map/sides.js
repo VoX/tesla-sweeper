@@ -136,9 +136,3 @@ export function curbsNear({ streets, buildings, car }) {
   return curbs;
 }
 
-/** a curb's status from its next sweep: 'sweep' today or tomorrow, 'soon' within 4 days, else 'clear' */
-export function curbStatus(nextDate, todayET) {
-  if (!nextDate) return 'clear';
-  const d = Math.round((Date.parse(nextDate + 'T12:00:00Z') - Date.parse(todayET + 'T12:00:00Z')) / 86400000);
-  return d <= 1 ? 'sweep' : d <= 4 ? 'soon' : 'clear';
-}
