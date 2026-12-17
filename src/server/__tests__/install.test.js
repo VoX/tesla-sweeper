@@ -46,7 +46,7 @@ describe('slack bot-install flow', () => {
     expect(res.body.url).toContain('https://slack.com/oauth/v2/authorize?');
     expect(res.body.url).toContain('client_id=test-slack-client');
     expect(res.body.url).toContain(`state=${res.body.state}`);
-    expect(res.body.url).toContain('scope=chat%3Awrite%2Cim%3Awrite');
+    expect(res.body.url).toContain('scope=chat%3Awrite%2Cim%3Awrite%2Cfiles%3Awrite');   // (files:write: the map upload)
   });
 
   it('callback rejects a missing code', async () => {

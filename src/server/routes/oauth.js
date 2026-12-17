@@ -58,7 +58,7 @@ oauthRouter.post('/api/slack/oauth/install/start', (req, res) => {
   if (!state) return res.status(503).json({ detail: 'OAuth state registry full — try again' });
   const params = new URLSearchParams({
     client_id: SLACK_CLIENT_ID,
-    scope: 'chat:write,im:write',
+    scope: 'chat:write,im:write,files:write',   // (files:write: the move-your-car DM's map as an upload, 12-17)
     redirect_uri: SLACK_INSTALL_REDIRECT_URI,
     state,
   });
