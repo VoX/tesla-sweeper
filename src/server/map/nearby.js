@@ -26,6 +26,9 @@ export const FETCH_R = 270;          // metres round the cell centre: the map's 
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const ATTEMPT_MS = 45000;            // one Overpass call (it queues before running; 34 s seen)
 const BACKOFF_MS = [0, 5000, 15000];  // three tries, ~2.5 min worst case
+// the tries alternate servers: which public Overpass answers claw changes week to week (11-24: overpass-api.de 406'd
+// every request and private.coffee worked; 12-17 the reverse, private.coffee's database missing)
+export const ENDPOINTS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 
 const mem = new Map();
 let prunedAt = 0;
@@ -105,9 +108,10 @@ export async function fetchNearby(lat, lng, { signal, fetch: f = globalThis.fetc
   if (m && Date.now() - m.at < TTL_MS) return m.value;
   const d = cache && readDisk(cell.key);
   if (d) { mem.set(cell.key, d); return d.value; }
-  const url = `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(nearbyQuery(cell.lat, cell.lng, FETCH_R))}`;
+  const data = encodeURIComponent(nearbyQuery(cell.lat, cell.lng, FETCH_R));
   let last;
-  for (const back of BACKOFF_MS) {
+  for (const [k, back] of BACKOFF_MS.entries()) {
+    const url = `${ENDPOINTS[k % ENDPOINTS.length]}?data=${data}`;
     if (back) await wait(back);
     signal?.throwIfAborted();
     try {

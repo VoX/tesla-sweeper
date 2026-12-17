@@ -183,6 +183,7 @@ describe('nearby: Overpass, its cell cache and retries', () => {
     expect(v.streets).toHaveLength(1);
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(sleep.mock.calls.map((c) => c[0])).toEqual([5000, 15000]);
+    expect(fetch.mock.calls.map((c) => new URL(c[0]).host)).toEqual(['overpass-api.de', 'overpass.private.coffee', 'overpass-api.de']);
     expect(readdirSync(CACHE_DIR)).toContain(`${cellOf(42.3851, -71.1079).key}.json`);
     // a car elsewhere in the same cell: from disk, no fetch (the memory cache cleared first)
     _resetNearbyCache();
