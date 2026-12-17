@@ -133,6 +133,15 @@ export async function checkSubNow(sub, todayET) {
   return out;
 }
 
+// The move map's window: from noon ET the day's 8 AM - 12 PM sweep is over, so a curb swept today is clear until its
+// next one. From the clock, not the run mode: the run endpoint can fire a 'daily' run at 10 AM.
+export const pastNoonET = (now = new Date()) =>
+  parseInt(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hour12: false }).format(now), 10) % 24 >= 12;
+
+// the road the car's side was detected on (whichSide's nearest named road), so the map leaves out the right curb at
+// a corner; null (then map/dm.js uses the geocoded street) when it found none
+const sideRoad = (o) => { const r = o.side_detection?.road_name; return r && r !== 'unknown' ? r : null; };
+
 let runningNotifications = null;
 let runningMode = null;
 
@@ -239,8 +248,7 @@ export async function runNotifications({ mode = 'daily', todayET: todayOverride 
           ? out.last_dm_key === key
           : out.last_dm_date === todayET;
         if (dup) { out.dm_skipped = 'already-sent'; continue; }
-        // the noon and evening runs: today's 8 AM - 12 PM sweep is over, so the map counts from tomorrow
-        const dm = await sendMoveDM({ out, todayET, pastNoon: true, event: out.plan.primaryEvent,
+        const dm = await sendMoveDM({ out, todayET, pastNoon: pastNoonET(), event: out.plan.primaryEvent, carStreet: sideRoad(out),
           text: formatPlanDM({ vehicleName: out.vehicle_name, address: out.address, plan: out.plan, nearestNote: out.nearest_note }) });
         out.dm_sent = dm.ok;
         out.dm_error = dm.error || null;
@@ -255,7 +263,7 @@ export async function runNotifications({ mode = 'daily', todayET: todayOverride 
         if (!out.ok || out.status !== 'danger') continue;
         if (out.last_dayof_date === todayET) { out.dm_skipped = 'already-sent'; continue; }
         const event = (out.sweep_events || []).find((e) => e.date === todayET && (!out.car_side || e.side === out.car_side || e.side === 'both')) || null;
-        const dm = await sendMoveDM({ out, todayET, pastNoon: false, event,
+        const dm = await sendMoveDM({ out, todayET, pastNoon: pastNoonET(), event, carStreet: sideRoad(out),
           text: formatDayOfDM({ vehicleName: out.vehicle_name, address: out.address, message: out.message, nearestNote: out.nearest_note }) });
         out.dm_sent = dm.ok;
         out.dm_error = dm.error || null;

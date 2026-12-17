@@ -29,18 +29,19 @@ export function pickLines(picks) {
 
 /**
  * { lat, lng, todayET, pastNoon (the cron's noon / evening runs), carStreet, carSide (the car's own curb, left out of the
- *   picks), title, subtitle } -> { png (Buffer), lines (string[]), picks, curbs }
+ *   picks), title, subtitle, signal (stops Overpass and Recollect: the DM's budget) } -> { png (Buffer), lines (string[]), picks, curbs }
  * deps: injectable for tests ({ fetchNearby, scheduleCurbs, svgToPng })
  */
-export async function buildMoveMap({ lat, lng, todayET, pastNoon = false, carStreet = null, carSide = null, title = '', subtitle = '' }, deps = {}) {
+export async function buildMoveMap({ lat, lng, todayET, pastNoon = false, carStreet = null, carSide = null, title = '', subtitle = '', signal }, deps = {}) {
   const D = { fetchNearby, scheduleCurbs, svgToPng, ...deps };
-  const near = await D.fetchNearby(lat, lng);
+  const near = await D.fetchNearby(lat, lng, { signal });
   const car = { lat, lng };
   const curbs = curbsNear({ streets: near.streets, buildings: near.addressed, car });
   if (!curbs.length) throw new Error('no curbs with OSM house numbers near the car');
   // after noon the day's 8 AM - 12 PM sweep is over: a curb swept today is clear until its next one
-  const scheduled = await D.scheduleCurbs(curbs, { today: todayET, from: pastNoon ? addDays(todayET, 1) : todayET });
+  const scheduled = await D.scheduleCurbs(curbs, { today: todayET, from: pastNoon ? addDays(todayET, 1) : todayET, signal });
   const { curbs: drawn, picks } = pickCurbs(scheduled, { carStreet, carSide });
   const svg = moveMapSvg({ car, R: MAP_R, streets: near.streets, buildings: near.buildings, curbs: drawn, title, subtitle });
-  return { png: D.svgToPng(svg), svg, lines: pickLines(picks), picks, curbs: drawn };
+  signal?.throwIfAborted();
+  return { png: await D.svgToPng(svg), svg, lines: pickLines(picks), picks, curbs: drawn };
 }

@@ -1,99 +1,119 @@
 // The move map's street sides (pure: no network). From OSM's nearby named drivable streets and addressed buildings,
-// each street's two curbs are told apart the way integrations/overpass.js whichSide does for the car's own curb: a
-// building's side of the street line (cross-product sign) voted against its house-number parity. Each curb gets the
-// address nearest the car on it (its schedule is looked up by that address, map/schedule.js) and the street's
-// distance from the car. Lat/lng are treated as planar at street scale, as overpass.js does (a cross product's sign
-// does not change when one axis is scaled).
+// a street's two curbs are told apart the way integrations/overpass.js whichSide does for the car's own curb: a
+// building's side of the street line (cross-product sign) voted against its house-number parity. Lat/lng are
+// treated as planar at street scale, as overpass.js does (a cross product's sign survives scaling one axis).
 //
-// A street is often several OSM ways, and ways are digitised in either direction, so "left of the way" can mean
-// opposite curbs on two ways of one street. orientWays turns them all one way first (chained through shared end
-// nodes, the rest by direction against the longest), so one sign means one curb along the whole street.
+// Per WAY, not per street: a street is often several OSM ways, digitised either way round, and a divided road is two
+// one-way carriageways drawn in their travel directions (so one runs against the other). Each way's odd side is
+// voted by the buildings nearest that way; a way with no buildings of its own (a short piece, a bridge) takes its
+// side from the nearest decided way of the street by comparing their local directions.
+//
+// Each curb is the BLOCK round its address nearest the car (map/schedule.js looks the schedule up by that address,
+// and a schedule is a block's): its way between the nearest junctions with other streets on either side, at most
+// BLOCK_CAP_M each way from the address.
 import { projectPointToSegment, crossSign, haversineMeters } from '../integrations/overpass.js';
 
-/** the nearest point of a polyline ([{lat,lng}]) to P -> { dist (deg), foot, seg: [A, B] } */
+export const BLOCK_CAP_M = 120;
+
+/** the nearest point of a polyline ([{lat,lng}]) to P -> { dist (deg), foot, i (segment index), seg: [A, B] } */
 export function nearestOnLine(P, line) {
   let best = null;
   for (let i = 0; i < line.length - 1; i++) {
     const r = projectPointToSegment(P, line[i], line[i + 1]);
-    if (!best || r.dist < best.dist) best = { ...r, seg: [line[i], line[i + 1]] };
+    if (!best || r.dist < best.dist) best = { ...r, i, seg: [line[i], line[i + 1]] };
   }
   return best;
 }
 
 const nodeKey = (p) => `${p.lat.toFixed(7)},${p.lng.toFixed(7)}`;
-const lineLen = (L) => { let s = 0; for (let i = 1; i < L.length; i++) s += haversineMeters(L[i - 1].lat, L[i - 1].lng, L[i].lat, L[i].lng); return s; };
+const metres = (a, b) => haversineMeters(a.lat, a.lng, b.lat, b.lng);
+const lerp = (a, b, t) => ({ lat: a.lat + (b.lat - a.lat) * t, lng: a.lng + (b.lng - a.lng) * t });
 
-/** the ways of one street ([[{lat,lng}]]), each possibly reversed so they all run the same way */
-export function orientWays(lines) {
-  const n = lines.length;
-  if (n < 2) return lines.slice();
-  const out = lines.slice(), done = new Array(n).fill(false);
-  let ref = 0;
-  for (let i = 1; i < n; i++) if (lineLen(lines[i]) > lineLen(lines[ref])) ref = i;
-  done[ref] = true;
-  const queue = [ref];
-  while (queue.length) {
-    const a = queue.shift(), A = out[a], aS = nodeKey(A[0]), aE = nodeKey(A[A.length - 1]);
-    for (let b = 0; b < n; b++) {
-      if (done[b]) continue;
-      const B = out[b], bS = nodeKey(B[0]), bE = nodeKey(B[B.length - 1]);
-      if (bS === aE || bE === aS) { done[b] = true; queue.push(b); }
-      else if (bE === aE || bS === aS) { out[b] = B.slice().reverse(); done[b] = true; queue.push(b); }
+/**
+ * the block of `line` round the point `foot` on its segment i: walking out both ways from the foot, up to and
+ * including the first vertex that is a junction (`isJunction`), the line's end, or `cap` metres along the line.
+ */
+export function blockAround(line, foot, i, isJunction, cap = BLOCK_CAP_M) {
+  const walk = (dir) => {
+    const pts = [];
+    let prev = foot, run = 0, k = dir < 0 ? i : i + 1;
+    while (k >= 0 && k < line.length) {
+      const v = line[k], d = metres(prev, v);
+      if (run + d > cap) { pts.push(lerp(prev, v, (cap - run) / d)); break; }
+      pts.push(v);
+      run += d;
+      if (isJunction(v)) break;
+      prev = v;
+      k += dir;
     }
-  }
-  const dir = (L) => [L[L.length - 1].lng - L[0].lng, L[L.length - 1].lat - L[0].lat];
-  const r = dir(out[ref]);
-  for (let b = 0; b < n; b++) {
-    if (done[b]) continue;
-    const d = dir(out[b]);
-    if (d[0] * r[0] + d[1] * r[1] < 0) out[b] = out[b].slice().reverse();
-  }
-  return out;
+    return pts;
+  };
+  return [...walk(-1).reverse(), foot, ...walk(1)];
 }
 
 /**
- * streets: [{ name, geom: [{lat,lng}] }] (one entry per OSM way; a name can span several ways)
- * buildings: [{ num, street, lat, lng }] (centroids of addressed buildings)
- * car: { lat, lng }
- * -> curbs: [{ street, parity: 'odd'|'even', sign: 1|-1 (left|right of the street's oriented ways), rep: { num, lat,
- *    lng } (the curb's building nearest the car), distM (car to the street), ways: [{ geom, sign }] }], nearest
- *    first. A street whose buildings do not settle which side is odd (a tie, or no numbers) has no curbs.
+ * streets: [{ name, geom: [{lat,lng}] }] (one entry per OSM way), buildings: [{ num, street, lat, lng }]
+ * (addressed buildings' centroids), car: { lat, lng }
+ * -> curbs: [{ street, parity: 'odd'|'even', rep: { num, lat, lng } (the curb's building nearest the car), distM (car
+ *    to the block), ways: [{ geom (the block), sign: 1|-1 (the curb's side of geom: + left of its direction) }] }],
+ *    nearest first. A street none of whose ways the buildings decide has no curbs.
  */
 export function curbsNear({ streets, buildings, car }) {
-  const byName = new Map();
+  const byName = new Map(), namesAt = new Map();
   for (const s of streets) {
     if (!s.name || !Array.isArray(s.geom) || s.geom.length < 2) continue;
     if (!byName.has(s.name)) byName.set(s.name, []);
     byName.get(s.name).push(s.geom);
+    for (const p of s.geom) {
+      const k = nodeKey(p);
+      if (!namesAt.has(k)) namesAt.set(k, new Set());
+      namesAt.get(k).add(s.name);
+    }
   }
   const curbs = [];
-  for (const [name, raw] of byName) {
-    const lines = orientWays(raw);
-    let oddLeft = 0, oddRight = 0;
-    const placed = [];
+  for (const [name, ways] of byName) {
+    const isJunction = (p) => [...(namesAt.get(nodeKey(p)) || [])].some((n) => n !== name);
+    // each building to its nearest way, and its side of that way
+    const votes = ways.map(() => ({ oddLeft: 0, oddRight: 0 })), members = [];
     for (const b of buildings) {
       if (b.street !== name || !Number.isFinite(b.num)) continue;
-      let best = null;
-      for (const line of lines) { const r = nearestOnLine(b, line); if (r && (!best || r.dist < best.dist)) best = r; }
+      let best = null, w = -1;
+      ways.forEach((line, k) => { const r = nearestOnLine(b, line); if (r && (!best || r.dist < best.dist)) { best = r; w = k; } });
       if (!best) continue;
       const s = crossSign(best.seg[0], best.seg[1], b);
       if (!s) continue;
       const odd = b.num % 2 === 1;
-      if ((s > 0) === odd) oddLeft++; else oddRight++;
-      placed.push({ ...b, sign: s });
+      if ((s > 0) === odd) votes[w].oddLeft++; else votes[w].oddRight++;
+      members.push({ ...b, way: w, sign: s });
     }
-    if (oddLeft === oddRight) continue;
-    const oddSign = oddLeft > oddRight ? 1 : -1;
-    let streetDist = Infinity;
-    for (const line of lines) { const r = nearestOnLine(car, line); if (r) streetDist = Math.min(streetDist, haversineMeters(car.lat, car.lng, r.foot.lat, r.foot.lng)); }
+    const oddSign = votes.map((v) => (v.oddLeft > v.oddRight ? 1 : v.oddRight > v.oddLeft ? -1 : 0));
+    if (!oddSign.some(Boolean)) continue;
+    // an undecided way: the nearest decided way's odd side, flipped if the two run opposite ways there
+    oddSign.forEach((s, k) => {
+      if (s) return;
+      const line = ways[k], m = Math.floor((line.length - 1) / 2), mid = lerp(line[m], line[m + 1], 0.5);
+      const dir = [line[m + 1].lng - line[m].lng, line[m + 1].lat - line[m].lat];
+      let best = null;
+      ways.forEach((other, j) => {
+        if (!oddSign[j] || j === k) return;
+        const r = nearestOnLine(mid, other);
+        if (r && (!best || r.dist < best.r.dist)) best = { r, j };
+      });
+      if (!best) return;
+      const [A, B] = best.r.seg, dot = dir[0] * (B.lng - A.lng) + dir[1] * (B.lat - A.lat);
+      oddSign[k] = dot >= 0 ? oddSign[best.j] : -oddSign[best.j];
+    });
     for (const parity of ['odd', 'even']) {
-      const sign = parity === 'odd' ? oddSign : -oddSign;
-      // the curb's buildings: its parity on its side (a building on the wrong side for its number is OSM noise)
-      const mine = placed.filter((b) => (b.num % 2 === 1) === (parity === 'odd') && b.sign === sign);
+      const sideOf = (w) => (parity === 'odd' ? oddSign[w] : -oddSign[w]);
+      // the curb's buildings: its parity, on its side of its own way (one on the wrong side for its number is noise)
+      const mine = members.filter((b) => (b.num % 2 === 1) === (parity === 'odd') && b.sign === sideOf(b.way));
       if (!mine.length) continue;
-      mine.sort((a, b) => haversineMeters(car.lat, car.lng, a.lat, a.lng) - haversineMeters(car.lat, car.lng, b.lat, b.lng));
-      curbs.push({ street: name, parity, sign, rep: { num: mine[0].num, lat: mine[0].lat, lng: mine[0].lng },
-        distM: Math.round(streetDist), ways: lines.map((geom) => ({ geom, sign })) });
+      const rep = mine.reduce((a, b) => (metres(car, b) < metres(car, a) ? b : a));
+      const line = ways[rep.way], at = nearestOnLine(rep, line);
+      const block = blockAround(line, at.foot, at.i, isJunction);
+      const near = nearestOnLine(car, block);
+      curbs.push({ street: name, parity, rep: { num: rep.num, lat: rep.lat, lng: rep.lng },
+        distM: Math.round(metres(car, near.foot)), ways: [{ geom: block, sign: sideOf(rep.way) }] });
     }
   }
   curbs.sort((a, b) => a.distM - b.distM || a.street.localeCompare(b.street) || (a.parity < b.parity ? -1 : 1));

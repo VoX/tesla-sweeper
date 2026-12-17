@@ -1,13 +1,14 @@
 // The move map as SVG, then PNG (resvg, system fonts: DejaVu Sans). North up, the car in the middle, R metres each
 // way. Buildings in a light fill, the streets white on a grey casing, and each scheduled curb (map/schedule.js) as a
 // coloured line set off the street on its own side: green clear, amber soon, red today / tomorrow, grey unknown.
-// A curb's schedule is one address's (its block), so its line is drawn only within CURB_M of that address. The
-// numbered curbs (the DM's list) get a badge beside the curb, kept clear of the car and of each other. Street names
-// run along their street and are left out where they would collide. OSM attribution in the corner.
-import { Resvg } from '@resvg/resvg-js';
+// A curb is the block its schedule belongs to (map/sides.js). The numbered curbs (the DM's list) get a badge beside
+// the curb, kept clear of the car and of each other. Street names run along their street and are left out where
+// they would collide. OSM attribution in the corner.
+//
+// resvg is a native module, loaded on first use (svgToPng): a missing or broken binding fails the map, which the DM
+// survives, instead of failing the server's import of the cron.
 
 export const COLORS = { clear: '#2e9e4f', soon: '#e0a020', sweep: '#d23b3b', unknown: '#9aa3ad' };
-export const CURB_M = 110;
 const ROAD = 14, CASING = 18, CURB_OFF = 10.5, CURB_W = 5, BADGE_OFF = 24, BG = '#f3f0e8';
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -42,19 +43,6 @@ export function offsetLine(pts, d) {
   return pts.map((p, i) => [p[0] + n[i][0] * d, p[1] + n[i][1] * d]);
 }
 
-/** the runs of a densified line whose points lie within r px of c: [[i0, i1]] index ranges */
-function runsNear(pts, c, r) {
-  const runs = [];
-  let s = -1;
-  pts.forEach((p, i) => {
-    const inside = Math.hypot(p[0] - c[0], p[1] - c[1]) <= r;
-    if (inside && s < 0) s = i;
-    if (!inside && s >= 0) { if (i - 1 > s) runs.push([s, i - 1]); s = -1; }
-  });
-  if (s >= 0 && pts.length - 1 > s) runs.push([s, pts.length - 1]);
-  return runs;
-}
-
 const path = (pts) => 'M' + pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join('L');
 const far = (p, list, d) => list.every((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) >= d);
 
@@ -71,22 +59,16 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
   for (const s of streets) L.push(`<path d="${path(s.geom.map(P))}" fill="none" stroke="#b9b3a6" stroke-width="${CASING}" stroke-linecap="round" stroke-linejoin="round"/>`);
   for (const s of streets) L.push(`<path d="${path(s.geom.map(P))}" fill="none" stroke="#ffffff" stroke-width="${ROAD}" stroke-linecap="round" stroke-linejoin="round"/>`);
 
-  // the curbs, within CURB_M of their address; numbered ones collect badge candidates along their drawn part
+  // the curbs (each its block); numbered ones collect badge candidates along it
   const avoid = [C];                 // points a badge or a label keeps clear of (the car first)
   const badges = [];
-  const curbR = CURB_M / mPerPx;
   for (const c of curbs) {
     const col = COLORS[c.status] || COLORS.unknown, rep = P(c.rep), cands = [];
     for (const w of c.ways) {
       const pts = densify(w.geom.map(P)), nrm = leftNormals(pts);
-      for (const [i0, i1] of runsNear(pts, rep, curbR)) {
-        const seg = [];
-        for (let i = i0; i <= i1; i++) {
-          seg.push([pts[i][0] + nrm[i][0] * CURB_OFF * w.sign, pts[i][1] + nrm[i][1] * CURB_OFF * w.sign]);
-          if (c.n != null) cands.push([pts[i][0] + nrm[i][0] * BADGE_OFF * w.sign, pts[i][1] + nrm[i][1] * BADGE_OFF * w.sign]);
-        }
-        L.push(`<path d="${path(seg)}" fill="none" stroke="${col}" stroke-width="${CURB_W}" stroke-linecap="round" stroke-linejoin="round"/>`);
-      }
+      const seg = pts.map((p, i) => [p[0] + nrm[i][0] * CURB_OFF * w.sign, p[1] + nrm[i][1] * CURB_OFF * w.sign]);
+      if (c.n != null) pts.forEach((p, i) => cands.push([p[0] + nrm[i][0] * BADGE_OFF * w.sign, p[1] + nrm[i][1] * BADGE_OFF * w.sign]));
+      L.push(`<path d="${path(seg)}" fill="none" stroke="${col}" stroke-width="${CURB_W}" stroke-linecap="round" stroke-linejoin="round"/>`);
     }
     if (c.n != null && cands.length) badges.push({ c, col, cands, rep });
   }
@@ -151,6 +133,8 @@ export function moveMapSvg({ car, R = 200, size = 720, streets, buildings, curbs
   return L.join('\n');
 }
 
-export function svgToPng(svg) {
-  return new Resvg(svg, { font: { loadSystemFonts: true, defaultFontFamily: 'DejaVu Sans' }, background: BG }).render().asPng();
+let resvg = null;
+export async function svgToPng(svg) {
+  resvg ||= (await import('@resvg/resvg-js')).Resvg;
+  return new resvg(svg, { font: { loadSystemFonts: true, defaultFontFamily: 'DejaVu Sans' }, background: BG }).render().asPng();
 }

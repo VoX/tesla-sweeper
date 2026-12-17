@@ -58,6 +58,14 @@ const inDays = (n) => {
   return d.toISOString().slice(0, 10);
 };
 
+// the move map's DM: the real one (the map is off in tests, so it sends through postSlackDM), wrapped to read what
+// the cron hands it
+vi.mock('../map/dm.js', async (importOriginal) => {
+  const real = await importOriginal();
+  return { ...real, sendMoveDM: vi.fn(real.sendMoveDM) };
+});
+const { sendMoveDM } = await import('../map/dm.js');
+
 vi.mock('../sweep/check.js', () => ({
   runSweepCheck: vi.fn(),
 }));
@@ -169,6 +177,18 @@ describe('runNotifications dispatch — plan-aware dedup', () => {
     expect(out.results[0].dm_map).toBe(false);
   });
 
+  it('hands the map a window from the clock: a daily run before noon still counts that morning\'s sweep', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const [utc, pastNoon] of [['2026-07-01T14:00:00Z', false], ['2026-07-01T16:00:00Z', true]]) {   // 10 AM, noon EDT
+        sendMoveDM.mockClear();
+        vi.setSystemTime(new Date(utc));
+        await run({ mode: 'daily' });
+        expect(sendMoveDM.mock.calls[0][0]).toMatchObject({ pastNoon, todayET: TODAY });
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
   it('evening re-run with an UNCHANGED plan dedupes on the key', async () => {
     const key = `${TODAY}|lone-flip|${inDays(3)}`;
     loadSubscribedUsers.mockReturnValue([{ ...SUB, last_dm_key: key, last_dm_date: TODAY }]);
@@ -244,6 +264,22 @@ describe('day-of last call (7am)', () => {
     expect(out.results[0].dm_sent).toBe(true);
     expect(postSlackDM).toHaveBeenCalledWith('U060NLFUM', expect.stringContaining('8AM TODAY'));
     expect(patchUser).toHaveBeenCalledWith('sub1', { last_dayof_date: TODAY });
+  });
+
+  it('hands the 7 AM map the morning window, today\'s sweep on the car\'s side, and the road the side was found on', async () => {
+    loadSubscribedUsers.mockReturnValue([{ ...SUB, next_event_date: TODAY }]);
+    runSweepCheck.mockResolvedValue({
+      ...SWEEP_T3, status: 'danger', message: 'Sweeping TODAY on YOUR side (even side, 8AM-12PM). $50 fine!',
+      side_detection: { side: 'even', car_house_number: 12, road_name: 'Harvard Street' },
+      sweep_events: [{ date: TODAY, side: 'odd', time: '10:00 AM - 12:00 PM' }, { date: TODAY, side: 'even', time: '8:00 AM - 12:00 PM' }],
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-07-01T11:00:00Z'));   // 7 AM EDT
+      await run({ mode: 'dayof' });
+    } finally { vi.useRealTimers(); }
+    expect(sendMoveDM.mock.calls[0][0]).toMatchObject({ pastNoon: false, carStreet: 'Harvard Street',
+      event: { date: TODAY, side: 'even', time: '8:00 AM - 12:00 PM' } });
   });
 
   it('stays silent when the car is on the safe side', async () => {
